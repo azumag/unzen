@@ -19,6 +19,7 @@
 
 ## 設計判断
 
+- [`research-2026-12-dispatch-and-coded-privacy.md`](./research-2026-12-dispatch-and-coded-privacy.md) — 2026-12のリサーチ取り込み。#167向けに`session.run()`の初回と定常を分けて測る土台（D1）と、計算提供者に入力を見せない1次符号化分散の試作（C1）。どちらも契約テストのみ
 - [`cloudflare-wasm-adoption-decision.md`](./cloudflare-wasm-adoption-decision.md) — #301/#312 のCloudflare Workers Wasm採否。現時点は **limited-adoption** で、small pure deterministic kernelのみ条件付き許可し、production validator/Coordinator置換と性能根拠なしの移行は禁止
 
 ## 読み方
