@@ -398,6 +398,8 @@ export const RESULT_DIGEST_AUTHORITY = Object.freeze({
     'logitsElementCount',
     'artifactLayout',
     'segmentExternalData',
+    'segment0RunTiming',
+    'segment1RunTiming',
   ]),
   validatedGate: Object.freeze([
     'status',

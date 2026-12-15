@@ -17,6 +17,10 @@ The browser worker registration contract remains defined in `runtime-validation.
 
 `browser-runtime-config.js` only resolves query values. Validation remains fail-closed in bootstrap before external runtime loading, with execution-side defenses kept where they already exist. Coordinator trust checks remain authoritative for registration and run evidence.
 
+## Opt-in repeated run timing
+
+By default each segment runs once and `segment0ExecutionMs` / `segment1ExecutionMs` record that single cold run. Opening the page with `?timingRuns=N` (and optionally `&timingWarmup=W`, default `2`) runs the same session once cold, `W` more times untimed and `N` timed times (`run-timing.js`, total capped at 1000). The `*ExecutionMs` fields keep meaning the first run; the result record additionally carries `segment0RunTiming` / `segment1RunTiming` (`firstRunMs` (same value as `*ExecutionMs`), `warmupRuns`, `sampleCount`, `p50Ms`, `p95Ms`, `minMs`, `maxMs`, `firstToP50Ratio`) as unattested supplemental telemetry. Each timed run includes uploading the CPU input tensors and reading outputs back to the CPU, because no `preferredOutputLocation` is set. Segment0 runs `1 + W + N` times before posting its checkpoint, so for large `N` raise segment1's `&checkpointWaitMs=` or press segment1's Execute after segment0 finishes. Invalid values fail in bootstrap before ONNX Runtime is loaded. These are per-run times for one segment; they are not per-dispatch or per-token costs (session creation and checkpoint relay are excluded). See `../../docs/research-2026-12-dispatch-and-coded-privacy.md`.
+
 ## Resume evidence contract
 
 Result payloads use an explicit boolean `resumedFromCheckpoint` field. The browser runner emits `false` for the primary `segment1` role and `true` for `standby`. The Coordinator requires an actual JSON boolean, binds it to the authenticated registered worker role before mutating result state, and includes the exact value in the immutable result digest. A primary result claiming resume or a standby result denying resume is rejected as `result-resume-role-mismatch`; missing or coercible values are rejected as malformed result payloads.

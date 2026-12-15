@@ -106,6 +106,10 @@ function supplementalFields(tag: string) {
     logitsElementCount: tag === 'a' ? 16 : 32,
     artifactLayout: 'per-segment-external-data',
     segmentExternalData: [{ path: `weights-${tag}.bin`, bytes: 1024 }],
+    // Opt-in repeated-run timing (run-timing.js) is supplemental too: a retry
+    // that differs only here must stay idempotent and keep the first record.
+    segment0RunTiming: { firstRunMs: tag === 'a' ? 10 : 11, warmupRuns: 2, sampleCount: 20, p50Ms: 1, p95Ms: 2, minMs: 1, maxMs: 3, firstToP50Ratio: tag === 'a' ? 10 : 11 },
+    segment1RunTiming: { firstRunMs: tag === 'a' ? 20 : 21, warmupRuns: 2, sampleCount: 20, p50Ms: 2, p95Ms: 3, minMs: 2, maxMs: 4, firstToP50Ratio: tag === 'a' ? 10 : 10.5 },
   };
 }
 

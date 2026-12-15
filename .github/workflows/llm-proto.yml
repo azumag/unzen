@@ -62,6 +62,7 @@ jobs:
           node --check browser-harness/webgpu-2b-split/p0-manifest-contract.js
           node --check browser-harness/webgpu-2b-split/runner-v3.js
           node --check browser-harness/webgpu-2b-split/run-timing.js
+          node --check browser-harness/webgpu-2b-split/runner-bootstrap.js
           node --check browser-harness/endpoint-tile-webgpu/serve.mjs
           node --check browser-harness/endpoint-tile-webgpu/contract.js
           node --check browser-harness/endpoint-tile-webgpu/runner.js

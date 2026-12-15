@@ -24,6 +24,42 @@
  */
 export const RUN_TIMING_MAX_RUNS = 1000;
 
+/** Warm-up runs discarded when only `timingRuns` is given (first run is always separate). */
+export const DEFAULT_RUN_TIMING_WARMUP_RUNS = 2;
+
+function parseQueryInteger(raw, name) {
+  // Number('') is 0 and Number('1e1') is 10; accept only plain decimal digits.
+  if (!/^\d+$/.test(raw)) throw new Error(`${name} must be a non-negative integer: ${raw}`);
+  return Number(raw);
+}
+
+/**
+ * Opt-in switch for repeated `session.run()` timing in the split runner.
+ * Absent `timingRuns` means off, so default runs keep their single-run
+ * behaviour and cost. Invalid values fail at page load, before any model is
+ * fetched, matching the other runtime preflights.
+ */
+export function readRunTimingQuery(params) {
+  if (!params || typeof params.get !== 'function') {
+    throw new TypeError('run timing query requires URLSearchParams-compatible input');
+  }
+  const rawRuns = params.get('timingRuns');
+  const rawWarmup = params.get('timingWarmup');
+  if (rawRuns === null) {
+    if (rawWarmup !== null) throw new Error('timingWarmup requires timingRuns');
+    return null;
+  }
+  const measuredRuns = parseQueryInteger(rawRuns, 'timingRuns');
+  const warmupRuns = rawWarmup === null
+    ? DEFAULT_RUN_TIMING_WARMUP_RUNS
+    : parseQueryInteger(rawWarmup, 'timingWarmup');
+  if (measuredRuns < 1) throw new Error('timingRuns must be at least 1');
+  if (1 + warmupRuns + measuredRuns > RUN_TIMING_MAX_RUNS) {
+    throw new Error(`total runs must not exceed ${RUN_TIMING_MAX_RUNS}`);
+  }
+  return { warmupRuns, measuredRuns };
+}
+
 function assertNonNegativeFinite(value, label) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     throw new Error(`${label} must be a non-negative finite number`);

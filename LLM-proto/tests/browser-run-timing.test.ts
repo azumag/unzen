@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_RUN_TIMING_WARMUP_RUNS,
   RUN_TIMING_MAX_RUNS,
   measureRepeatedRuns,
+  readRunTimingQuery,
   summarizeRunTimings,
 } from '../browser-harness/webgpu-2b-split/run-timing.js';
+import { RESULT_DIGEST_AUTHORITY } from '../browser-harness/webgpu-2b-split/serve.mjs';
 
 /** Deterministic clock: each call returns the next scripted timestamp. */
 function scriptedClock(timestamps: number[]): () => number {
@@ -99,5 +102,42 @@ describe('measureRepeatedRuns', () => {
     const run = vi.fn(async () => 1);
     await expect(measureRepeatedRuns({ run, ...options } as never)).rejects.toThrow();
     expect(run).not.toHaveBeenCalled();
+  });
+});
+
+describe('readRunTimingQuery', () => {
+  it('keeps repeated timing off unless timingRuns is given, so default runs are unchanged', () => {
+    expect(readRunTimingQuery(new URLSearchParams())).toBeNull();
+  });
+
+  it('uses the default warmup when only timingRuns is given', () => {
+    expect(readRunTimingQuery(new URLSearchParams({ timingRuns: '20' })))
+      .toEqual({ warmupRuns: DEFAULT_RUN_TIMING_WARMUP_RUNS, measuredRuns: 20 });
+  });
+
+  it('accepts an explicit warmup, including zero', () => {
+    expect(readRunTimingQuery(new URLSearchParams({ timingRuns: '5', timingWarmup: '0' })))
+      .toEqual({ warmupRuns: 0, measuredRuns: 5 });
+  });
+
+  it.each([
+    ['zero runs', { timingRuns: '0' }],
+    ['fractional runs', { timingRuns: '1.5' }],
+    ['non-numeric runs', { timingRuns: 'many' }],
+    ['empty runs', { timingRuns: '' }],
+    ['negative warmup', { timingRuns: '5', timingWarmup: '-1' }],
+    ['warmup without runs', { timingWarmup: '3' }],
+    ['budget exceeded', { timingRuns: String(RUN_TIMING_MAX_RUNS), timingWarmup: '0' }],
+  ])('fails closed at startup on %s', (_label, query) => {
+    expect(() => readRunTimingQuery(new URLSearchParams(query))).toThrow();
+  });
+});
+
+describe('run timing in the split result record', () => {
+  it('classifies both segment timings as unattested supplemental telemetry, outside the digest', () => {
+    expect(RESULT_DIGEST_AUTHORITY.supplemental).toContain('segment0RunTiming');
+    expect(RESULT_DIGEST_AUTHORITY.supplemental).toContain('segment1RunTiming');
+    expect(RESULT_DIGEST_AUTHORITY.digestBound).not.toContain('segment0RunTiming');
+    expect(RESULT_DIGEST_AUTHORITY.digestBound).not.toContain('segment1RunTiming');
   });
 });

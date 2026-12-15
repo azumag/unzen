@@ -28,14 +28,22 @@ Unzen はカーネルを持たないので、論文の「カーネル融合」�
 | 段階 | 内容 | 状態 |
 |---|---|---|
 | D1 | 初回・warmup・定常 N 回を分けて集計する `measureRepeatedRuns` / `summarizeRunTimings` | **本PR**（契約テストのみ） |
-| D2 | `runner-v3.js` と endpoint tile harness に opt-in で D1 を組み込み、report に `timing` を追加 | 次（実ブラウザが必要） |
+| D2 | `runner-v3.js` に opt-in（`?timingRuns=N&timingWarmup=W`）で D1 を組み込み、結果記録に `segment0RunTiming` / `segment1RunTiming` を追加（digest 外の補足情報）。endpoint tile harness への組み込みは別 | **本PR**で runner-v3 分は実装済み。実ブラウザでの計測は未実施 |
 | D3 | 同一 worker 内の隣接 span / tile 間を `gpu-buffer` で受け渡し、読み戻し回数を report に記録 | D2 の数値を見てから |
 | D4 | endpoint tile に `enableGraphCapture` を試し、D2 の数値と比較 | D3 の後 |
 
-D2 以降は実ブラウザでの計測が必要なので、この PR では入れていない。D2・D3 の注意:
+D2 は計測を有効にする仕組みまで入れた。実ブラウザで2台を動かして数値を取るのは人の手が要る（下の手順）。D3 以降は D2 の数値を見てから。D2・D3 の注意:
 
 - endpoint harness は tile ごとに session を作り直すので、その構成では session 作成の費用も毎トークン払う。warm な run の時間だけを見ると1トークンあたりの費用を小さく見積もる。session を保持して繰り返すと、一度に1つの payload だけを載せる予算方針とぶつかる。
 - `gpu-buffer` 出力にすると `await run()` が GPU の完了を待たなくなり、測っている中身が変わる。またランタイムが作った出力テンソルは `dispose()` が必要で、`measureRepeatedRuns` に渡す `run` の中で前回分を解放しないと GPU メモリが漏れる。
+
+### D2 の測り方（実ブラウザ）
+
+1. いつもの2ブラウザ手順（`real-two-segment-webgpu-e2e.md`）で、両方のページの URL に `&timingRuns=20` を足す（warmup は既定で2回）。segment0 は 1+W+N 回実行するので、segment1 が checkpoint を待つ時間（既定 120 秒）を超えることがある。segment1 の URL に `&checkpointWaitMs=…` を足すか、segment0 が終わってから segment1 の Execute を押す。
+2. 結果記録の `segment0RunTiming` / `segment1RunTiming` を見る。`firstToP50Ratio` が初回の過大さ、`p50Ms` が segment 1回あたりの warm な実行時間。
+3. 2分割のまま分割位置や大きさを変えた計画どうしで `segment0RunTiming.p50Ms + segment1RunTiming.p50Ms` を比べる。session 作成と checkpoint 中継は別に数える。このハーネスは p0 契約で segment が2つに固定されているので、segment を3つ以上にした比較（#167 の ~200MiB 分割など）はできない。それには N 分割の runner が要る。
+
+`p50Ms` には毎回の入力の GPU への転送と出力の CPU への読み戻しも入る（出力の置き場所を指定していないため）。D3 と比べるときはこの差を考える。
 
 ## 2. 符号化分散（GenomeOcean Anywhere, arXiv 2609.35882）
 
