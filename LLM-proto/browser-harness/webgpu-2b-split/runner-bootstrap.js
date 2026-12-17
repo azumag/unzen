@@ -3,6 +3,7 @@ import { readBrowserRuntimeQueryConfig } from './browser-runtime-config.js';
 import { validateBrowserCheckpointWaitConfig } from './checkpoint-wait-config.js';
 import { validateSmolLm2P0RuntimeParameters } from './p0-manifest-contract.js';
 import { validateBrowserRunId } from './run-id.js';
+import { readRunTimingQuery } from './run-timing.js';
 import {
   validateBrowserKvGeometry,
   validateBrowserWorkerRegistrationConfig,
@@ -28,6 +29,8 @@ validateBrowserCheckpointWaitConfig({ role, checkpointWaitMs });
 if (artifactBudgetMode === 'p0') {
   validateSmolLm2P0RuntimeParameters({ modelId, kvHeads, headSize });
 }
+// Opt-in repeated timing (?timingRuns / ?timingWarmup): reject bad values before loading ORT.
+readRunTimingQuery(params);
 
 await new Promise((resolve, reject) => {
   const script = document.createElement('script');

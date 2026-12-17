@@ -154,6 +154,8 @@ environment metadata、artifact locator、SHA-256、verifier、freshnessを持�
 | CheckpointTransferMeasurement | `src/checkpoint-transfer-measurement.ts` | deterministic payload / estimate |
 | BrowserWorkerRetention | `src/browser-worker-retention.ts` | supplied session sample aggregation |
 | CoordinatorPrototype | `src/coordinator-prototype.ts` | simulated Coordinator report |
+| CodedLinearShare | `src/coded-linear-share.ts` | synthetic contract test（線形写像の1次符号化分散の試作。設計は[`docs/research-2026-12-dispatch-and-coded-privacy.md`](./docs/research-2026-12-dispatch-and-coded-privacy.md)） |
+| RunTiming | `browser-harness/webgpu-2b-split/run-timing.js` | synthetic contract test（`session.run()`の初回と定常を分けて集計。harnessへの組み込みは未実施） |
 
 ### Workers / operations gates
 
@@ -346,6 +348,7 @@ contract gateが揃っていても、実provider・実tax filing・実browser ar
 | [`PLAN.md`](./PLAN.md) | 確定方針とpipeline計画 | 設計基準。仮定値は実測値と区別する |
 | [`docs/evidence-readiness.md`](./docs/evidence-readiness.md) | evidence levelとreadiness規約 | #108で導入、gate移行#101で適用 |
 | [`docs/model-manifest.md`](./docs/model-manifest.md) | `SegmentedModelManifest` / validator | #102で導入 |
+| [`docs/research-2026-12-dispatch-and-coded-privacy.md`](./docs/research-2026-12-dispatch-and-coded-privacy.md) | WebGPU呼び出し負荷の計測・削減と符号化分散の取り込み設計 | 設計＋契約テストのみ、実ブラウザ未検証 |
 | [`docs/2b-two-worker-prototype.md`](./docs/2b-two-worker-prototype.md) | 2B / 2-worker milestone | contract harnessあり + 単一ワーカーWebGPU実測記録（2026-08-06） |
 | [`docs/adaptive-chunk-dispatcher.md`](./docs/adaptive-chunk-dispatcher.md) | adaptive dispatcher | simulated logicあり |
 | [`docs/webgpu-30b-partial-inference-feasibility.md`](./docs/webgpu-30b-partial-inference-feasibility.md) | 30B partial inferenceの判定項目 | metadata gateあり、実browser検証は別 |

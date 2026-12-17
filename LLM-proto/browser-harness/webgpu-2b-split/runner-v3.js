@@ -8,6 +8,7 @@ import {
 } from './artifact-cache.js';
 import { readBrowserRuntimeQueryConfig } from './browser-runtime-config.js';
 import { exactByteSum } from './exact-byte-sum.js';
+import { measureRepeatedRuns, readRunTimingQuery } from './run-timing.js';
 import { readCheckpointRelayReceipt } from './checkpoint-receipt.js';
 import { readCheckpointPayloadResponse } from './checkpoint-payload-response.js';
 import { readResultAcceptanceReceipt } from './result-acceptance-receipt.js';
@@ -45,6 +46,8 @@ const {
   artifactBudgetMode,
   checkpointWaitMs,
 } = readBrowserRuntimeQueryConfig(params);
+// null unless the page was opened with ?timingRuns=N (opt-in, see run-timing.js).
+const runTiming = readRunTimingQuery(params);
 const workerId = explicitWorkerId ?? `${role}-${crypto.randomUUID().slice(0, 8)}`;
 // Mirror the atomic publisher's MAX_PREVIOUS_MANIFEST_BYTES / MAX_STAGED_MANIFEST_BYTES.
 const MAX_SPLIT_MANIFEST_BYTES = 4 * 1024 * 1024;
@@ -80,6 +83,28 @@ function log(message) {
 function status(message, kind = 'ok') {
   statusEl.textContent = message;
   statusEl.className = kind;
+}
+
+/**
+ * Run one segment. By default this is the historical single timed run. With
+ * ?timingRuns=N the same session is run again (warmup + N timed runs) so the
+ * report can separate the cold first run (shader compile, pipeline creation)
+ * from the warm per-run cost that #167 needs. executionMs stays the first
+ * run so the digest-bound *ExecutionMs fields keep their meaning; the outputs
+ * of the last run are used, and every run is checked for abort first.
+ */
+async function runSessionTimed(session, feeds, outputNames, signal) {
+  const runOnce = async () => {
+    throwIfAborted(signal);
+    return session.run(feeds, outputNames);
+  };
+  if (!runTiming) {
+    const started = performance.now();
+    const outputs = await runOnce();
+    return { outputs, executionMs: performance.now() - started, timing: undefined };
+  }
+  const { lastResult, timing } = await measureRepeatedRuns({ run: runOnce, ...runTiming });
+  return { outputs: lastResult, executionMs: timing.firstRunMs, timing };
 }
 
 function modelUrl(relativePath) {
@@ -361,9 +386,12 @@ async function runSegment0(manifest, manifestDigest, signal) {
     const feeds = makeFeeds(prepared.sessionOwner.session, tokenIds);
     throwIfAborted(signal);
     const boundaryNames = manifest.boundary.tensors.map((entry) => entry.name);
-    const started = performance.now();
-    const outputs = await prepared.sessionOwner.session.run(feeds, boundaryNames);
-    const executionMs = performance.now() - started;
+    const { outputs, executionMs, timing } = await runSessionTimed(
+      prepared.sessionOwner.session,
+      feeds,
+      boundaryNames,
+      signal,
+    );
     throwIfAborted(signal);
     const tensors = boundaryNames.map((name) => tensorToWire(name, outputs[name]));
     const tensorBytes = exactByteSum(
@@ -382,6 +410,7 @@ async function runSegment0(manifest, manifestDigest, signal) {
         prompt,
         inputTokenIds: tokenIds,
         segmentExecutionMs: executionMs,
+        segmentRunTiming: timing,
         artifactCache: prepared.artifactCache,
         tensors,
         adapter: await adapterInfo(),
@@ -443,9 +472,12 @@ async function runSegment1(manifest, manifestDigest, signal) {
   try {
     const feeds = makeFeeds(prepared.sessionOwner.session, tokenIds, boundary);
     throwIfAborted(signal);
-    const started = performance.now();
-    const outputs = await prepared.sessionOwner.session.run(feeds, [manifest.logitsOutput]);
-    const executionMs = performance.now() - started;
+    const { outputs, executionMs, timing } = await runSessionTimed(
+      prepared.sessionOwner.session,
+      feeds,
+      [manifest.logitsOutput],
+      signal,
+    );
     throwIfAborted(signal);
     const logits = outputs[manifest.logitsOutput];
     if (!logits) throw new Error(`missing logits output: ${manifest.logitsOutput}`);
@@ -475,6 +507,8 @@ async function runSegment1(manifest, manifestDigest, signal) {
       ),
       segment0ExecutionMs: checkpoint.segmentExecutionMs,
       segment1ExecutionMs: executionMs,
+      segment0RunTiming: checkpoint.segmentRunTiming,
+      segment1RunTiming: timing,
       artifactCache: {
         segment0: checkpoint.artifactCache,
         segment1: prepared.artifactCache,
