@@ -17,6 +17,7 @@ The following ratios must be finite and inside `[0, 1]`:
 - `gpuBusyRatio`
 - `cpuBusyRatio`
 - `failureRate`
+- `ownerShareScale` (optional; when present it must satisfy the same ratio rule, and omission means `1`)
 
 Zero throughput is intentionally valid. In particular, `checkpointBytesPerSecond = 0` remains a valid observation and produces an infinite checkpoint-transfer estimate instead of inventing throughput.
 
