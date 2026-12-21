@@ -22,7 +22,7 @@ import {
   InferenceStatus,
 } from './types.js';
 import type { SegmentAssignment, SegmentResult } from './protocol.js';
-import { WorkerPool, watchWorkerLoss } from './worker-pool.js';
+import { WorkerPool } from './worker-pool.js';
 import { CheckpointStore } from './checkpoint.js';
 import { snapshotSpanSegments } from './span-router.js';
 import {
@@ -30,7 +30,7 @@ import {
   type FinalOutputSnapshot,
 } from './final-output-snapshot.js';
 import { snapshotSegmentResultRoot } from './worker-result-root-snapshot.js';
-import { MAX_TIMER_DELAY_MS, withAbortableTimeout, delay } from './pipeline-utils.js';
+import { MAX_TIMER_DELAY_MS, withWorkerLossTimeout, delay } from './pipeline-utils.js';
 import { WorkerLostError } from './errors.js';
 
 /**
@@ -419,7 +419,11 @@ export class Pipeline {
         // the same stale/misrouted browser cannot immediately satisfy the retry.
         // Preserve a contract failure so, if retries cannot recover, callers get
         // the boundary violation rather than an unrelated no-worker error.
-        this.workerPool.markDisconnected(worker.id);
+        // A WorkerLostError was already recorded by the pool; the id may now
+        // belong to a fresh re-registration that must stay routable.
+        if (!(error instanceof WorkerLostError)) {
+          this.workerPool.markDisconnected(worker.id);
+        }
         if (error instanceof PipelineError) {
           lastContractError = error;
         }
@@ -592,19 +596,13 @@ export class Pipeline {
     // orphan the promise, so the worker receives the signal via the executor.
     // Churn tolerance: the worker-loss signal ends the attempt as soon as the
     // pool reports the browser gone, instead of after segmentTimeoutMs.
-    const label = `Segment ${assignment.segment.index}`;
-    const loss = watchWorkerLoss(this.workerPool, workerId);
-    return withAbortableTimeout(
+    return withWorkerLossTimeout(
+      this.workerPool,
+      workerId,
       (signal) => this.executor.execute(workerId, assignment, { signal }),
       this.options.segmentTimeoutMs,
-      label,
-      loss.signal,
-    ).catch((error: unknown) => {
-      if (loss.lost()) {
-        throw new WorkerLostError(`${label}: worker ${workerId} left before returning a result`);
-      }
-      throw error;
-    }).finally(() => loss.dispose());
+      `Segment ${assignment.segment.index}`,
+    );
   }
 }
 

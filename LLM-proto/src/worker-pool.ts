@@ -39,8 +39,9 @@ function describeRuntimeValue(value: unknown): string {
  *   heartbeat. It is IDLE and routable.
  * - `available`: a busy worker finished and is IDLE again.
  * - `lost`: the worker can no longer deliver in-flight work (unregistered,
- *   marked disconnected, or replaced by a re-registration on a new
- *   connection). Pipelines abort the span it was running.
+ *   marked disconnected, replaced by a re-registration on a new connection,
+ *   or removed after a drain finished). Pipelines abort the span it was
+ *   running. A worker already DISCONNECTED is not reported lost again.
  *
  * Writes through a live `WorkerInfo` view bypass notifications; only pool
  * methods report changes, which is what the transport/heartbeat layer uses.
@@ -97,13 +98,9 @@ export class WorkerPool {
   /** Register a new worker. Returns a guarded live WorkerInfo view. */
   register(registration: WorkerRegistration): WorkerInfo {
     const validated = this.validateRegistration(registration);
-    // Re-registration means a new connection: whatever the old record was
-    // running can no longer be delivered, and a pending drain belonged to
-    // the old connection.
-    if (this.workers.has(validated.workerId)) {
-      this.draining.delete(validated.workerId);
-      this.emit('lost', validated.workerId);
-    }
+    const previous = this.workers.get(validated.workerId);
+    // A pending drain belonged to the old connection.
+    this.draining.delete(validated.workerId);
 
     const info: WorkerInfo = {
       id: validated.workerId,
@@ -113,6 +110,12 @@ export class WorkerPool {
       lastHeartbeat: Date.now(),
     };
     this.workers.set(validated.workerId, info);
+    // Re-registration means a new connection: whatever the old record was
+    // running can no longer be delivered. The new record is stored first so
+    // abort listeners already observe the pool's final state.
+    if (previous !== undefined && previous.status !== WorkerStatus.DISCONNECTED) {
+      this.emit('lost', validated.workerId);
+    }
     this.emit('joined', validated.workerId);
     return this.viewOf(info);
   }
@@ -255,9 +258,12 @@ export class WorkerPool {
 
   private remove(stableId: WorkerId): boolean {
     this.draining.delete(stableId);
-    const removed = this.workers.delete(stableId);
-    if (removed) this.emit('lost', stableId);
-    return removed;
+    const worker = this.workers.get(stableId);
+    if (worker === undefined) return false;
+    this.workers.delete(stableId);
+    // A disconnected worker was already reported lost when it disconnected.
+    if (worker.status !== WorkerStatus.DISCONNECTED) this.emit('lost', stableId);
+    return true;
   }
 
   private emit(kind: WorkerPoolChange['kind'], id: WorkerId): void {

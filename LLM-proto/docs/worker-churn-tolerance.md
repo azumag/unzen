@@ -46,7 +46,8 @@ unzen はブラウザを開くだけで参加できることが強みで、参�
 - `subscribe(listener)` — pool のメソッドが状態を変えた直後に同期で通知する。
   - `joined`: 登録、または disconnected からの heartbeat 復帰
   - `available`: busy → idle
-  - `lost`: `unregister`、`markDisconnected`（二重には出さない）、同じ id の再登録（古い接続の分）
+  - `lost`: `unregister`、`markDisconnected`、同じ id の再登録（古い接続の分）、drain 後の削除。
+    すでに disconnected の worker は二度報告しない。再登録では新しい記録を保存してから通知する。
   - 例外を投げる listener は握りつぶし、他の listener と pool の状態更新を止めない。
   - live view への直接書き込みは通知しない（transport と heartbeat は pool のメソッドを使う前提）。
 - `drain(id)` — 穏当な離脱。idle なら即削除（`'removed'`）、busy なら新しい仕事を渡さず、
@@ -60,6 +61,9 @@ unzen はブラウザを開くだけで参加できることが強みで、参�
 - **失踪で即中断:** span 実行に `watchWorkerLoss` の signal を渡し、worker が抜けたら
   その場で abort して `WorkerLostError`（`ErrorCode.WorkerDisconnected`, retryable）にする。
   ユーザーのキャンセル（`AbortError` → `UserCancellation`）と取り違えないよう変換する。
+  失踪は pool がすでに記録しているので、この場合は `markDisconnected` しない
+  （同じブラウザが新しい接続で再登録していたら、その新しい記録を使い続けられるように）。
+  共通部分は `pipeline-utils.ts` の `withWorkerLossTimeout`。
 - **事前確認:** 各 span の開始前に担当 worker が今も idle か確認し、違えば責めずに
   最新 checkpoint から組み直す（他の要求に取られた場合も同じで、二重割り当てを防ぐ）。
 - **進捗連動の再試行:** `maxRetries` は「checkpoint が進まなかった連続失敗の上限」になった。
@@ -70,6 +74,11 @@ unzen はブラウザを開くだけで参加できることが強みで、参�
   だけ pool の変化を待ち、`joined`/`available` のたびにルートを再計算する。
   ルートができればすぐ続行、期限切れで 1 回の失敗として数える。小さすぎる端末の参加のように
   ルートができない変化では待ちを打ち切らない。未設定なら従来どおり `retryDelayMs` で再試行。
+  ルートは await の直後、`markBusy` まで同期で進む中で計算するので、同じ新参加者を
+  待っている別の要求に間で取られることはない。`run()` に取り消し signal はないため、
+  待ち時間の最悪値は（進捗リセット回数＋1）×（maxRetries＋1）× `joinWaitMs`。
+- **最後の原因を残す:** ルートが作れずに終わるとき、直前の span の失敗を `cause` に付ける。
+- drain で外れた worker には artifact の常駐記録を残さない。
 
 ### Pipeline（`Coordinator` が使う経路）
 
@@ -97,6 +106,9 @@ unzen はブラウザを開くだけで参加できることが強みで、参�
   KV キャッシュを持たない。複数トークン生成で worker に KV キャッシュを持たせるようになったら、
   Petals のように Coordinator が各 worker へ送った入力を保持し、代わりの worker で再生して
   KV を作り直す仕組みが要る。
+- **接続と workerId の結び付け。** `handleWorkerMessage` は接続の識別子を受け取らない。
+  偽の `worker:leaving` や `worker:register` で他人の worker を drain したり、実行中の span を
+  中断させたりできるので、transport 側で接続と `workerId` を検証する実装が要る（未実装）。
 - **ブラウザ側の送信。** `worker:leaving` を `pagehide` / 停止ボタンから送る実装と、
   実際にタブを閉じたときの検知時間の計測は実ブラウザで行う。
 

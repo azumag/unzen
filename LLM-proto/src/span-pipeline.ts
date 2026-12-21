@@ -29,7 +29,7 @@ import {
   WorkerStatus,
 } from './types.js';
 import type { SpanAssignment, SpanResult } from './protocol.js';
-import { WorkerPool, watchWorkerLoss } from './worker-pool.js';
+import { WorkerPool } from './worker-pool.js';
 import { CheckpointStore } from './checkpoint.js';
 import {
   SpanRouter,
@@ -42,7 +42,7 @@ import {
   type FinalOutputSnapshot,
 } from './final-output-snapshot.js';
 import { snapshotSpanResultRoot } from './worker-result-root-snapshot.js';
-import { MAX_TIMER_DELAY_MS, withAbortableTimeout, delay } from './pipeline-utils.js';
+import { MAX_TIMER_DELAY_MS, withWorkerLossTimeout, delay } from './pipeline-utils.js';
 import { SegmentTimeoutError, WorkerLostError } from './errors.js';
 
 /**
@@ -85,6 +85,10 @@ export interface SpanPipelineOptions {
    * the request without polling. Unset/0 keeps the fixed `retryDelayMs`
    * behaviour. Artifact download time on a cold browser is part of what this
    * wait has to cover, so production values are seconds to minutes.
+   *
+   * SpanPipeline.run has no cancellation signal, so the worst-case wall time
+   * spent waiting is (totalSegments - 1 progress resets + 1) ×
+   * (maxRetries + 1) × joinWaitMs.
    */
   readonly joinWaitMs?: number;
   /**
@@ -350,11 +354,22 @@ export class SpanPipeline {
     // Counts consecutive attempts that ended without committing a newer
     // checkpoint. Progress resets it; see SpanPipelineOptions.maxRetries.
     let failuresWithoutProgress = 0;
+    // Kept so a terminal "no route" still tells the caller what went wrong.
+    let lastError: unknown;
 
     for (;;) {
       let route = router.computeRoute(resumeSegment);
       if (!hasRoute(route) && joinWaitMs > 0) {
-        route = await this.waitForRoute(router, resumeSegment, joinWaitMs);
+        // Re-check the route on every join / revive / busy→idle change until
+        // one exists or the wait ends. The route is computed after the await,
+        // in the same synchronous run that reaches markBusy() in executeRoute,
+        // so a concurrent request waiting for the same new browser cannot
+        // take it in between. Losses cannot create a route and are ignored.
+        const deadline = Date.now() + joinWaitMs;
+        while (!hasRoute(route) && Date.now() < deadline) {
+          await this.nextUsefulPoolChange(deadline - Date.now());
+          route = router.computeRoute(resumeSegment);
+        }
       }
       if (!hasRoute(route)) {
         failuresWithoutProgress += 1;
@@ -362,6 +377,7 @@ export class SpanPipeline {
           throw new SpanPipelineError(
             `No viable route for unfinished suffix starting at segment ${resumeSegment}`,
             run.requestId,
+            lastError === undefined ? undefined : { cause: lastError },
           );
         }
         // With joinWaitMs the wait for a join already happened above.
@@ -384,6 +400,7 @@ export class SpanPipeline {
           resumeCheckpoint,
         );
       } catch (error) {
+        lastError = error;
         // A route may have completed one or more spans before a later worker
         // failed. Keep the newest validated boundary and retry only after it.
         const latest = this.checkpointStore.latest(
@@ -407,26 +424,7 @@ export class SpanPipeline {
     }
   }
 
-  /**
-   * Re-check the route on every pool change (join, revive, a busy worker
-   * freeing up) until one exists or `waitMs` elapses. Losses cannot create a
-   * route, so they are ignored. Returns null on timeout.
-   */
-  private async waitForRoute(
-    router: SpanRouter,
-    resumeSegment: number,
-    waitMs: number,
-  ): Promise<Route | null> {
-    const deadline = Date.now() + waitMs;
-    for (;;) {
-      const route = router.computeRoute(resumeSegment);
-      if (hasRoute(route)) return route;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return null;
-      await this.nextUsefulPoolChange(remaining);
-    }
-  }
-
+  /** Resolve on the next join/available change, or after `timeoutMs`. */
   private nextUsefulPoolChange(timeoutMs: number): Promise<void> {
     return new Promise((resolve) => {
       let unsubscribe: () => void = () => {};
@@ -524,11 +522,15 @@ export class SpanPipeline {
         }
 
         this.workerPool.markIdle(span.workerId);
-        this.options.artifactResidencyLedger?.markResidentRange(
-          span.workerId,
-          span.startSegment,
-          span.endSegment,
-        );
+        // A drained worker is removed by markIdle(); do not record residency
+        // for an id that left, or a later re-registration would inherit it.
+        if (this.workerPool.get(span.workerId) !== undefined) {
+          this.options.artifactResidencyLedger?.markResidentRange(
+            span.workerId,
+            span.startSegment,
+            span.endSegment,
+          );
+        }
 
         if (!isFinalSpan) {
           request.currentSegment = span.endSegment + 1;
@@ -551,7 +553,11 @@ export class SpanPipeline {
       } catch (error) {
         // A disconnected or contract-violating browser can no longer prove that
         // either its execution result or Cache API entry is trustworthy.
-        this.workerPool.markDisconnected(span.workerId);
+        // A WorkerLostError was already recorded by the pool, and the id may
+        // now belong to a fresh re-registration that must stay routable.
+        if (!(error instanceof WorkerLostError)) {
+          this.workerPool.markDisconnected(span.workerId);
+        }
         this.options.artifactResidencyLedger?.clearWorker(span.workerId);
         throw error;
       }
@@ -744,26 +750,18 @@ export class SpanPipeline {
     timeoutMs: number,
   ): Promise<SpanResult> {
     const label = `Span [${assignment.segments[0].index}-${assignment.segments[assignment.segments.length - 1].index}]`;
-    // Churn tolerance: a closed tab or heartbeat timeout reported to the pool
-    // aborts the span now instead of after `timeoutMs` (spanSize × per-segment
-    // timeout, often a minute or more). Lampas relies on a 3 s transport idle
-    // timeout for the same purpose; here the transport owner calls
-    // unregister()/markDisconnected() and the signal follows.
-    const loss = watchWorkerLoss(this.workerPool, workerId);
-    return withAbortableTimeout(
+    return withWorkerLossTimeout(
+      this.workerPool,
+      workerId,
       (signal) => this.executor.execute(workerId, assignment, signal),
       timeoutMs,
       label,
-      loss.signal,
     ).catch((error: unknown) => {
-      if (loss.lost()) {
-        throw new WorkerLostError(`${label}: worker ${workerId} left before returning a result`);
-      }
       if (error instanceof SegmentTimeoutError) {
         throw new SegmentTimeoutError(`${label} timed out after ${timeoutMs}ms`);
       }
       throw error;
-    }).finally(() => loss.dispose());
+    });
   }
 }
 
@@ -775,8 +773,9 @@ export class SpanPipelineError extends Error {
   constructor(
     message: string,
     public readonly requestId: InferenceRequestId,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = 'SpanPipelineError';
   }
 }

@@ -66,6 +66,10 @@ function spanResult(
   };
 }
 
+function listenerCount(pool: WorkerPool): number {
+  return (pool as unknown as { listeners: Set<unknown> }).listeners.size;
+}
+
 /** Resolve when `signal` aborts; never resolves otherwise (models a hung browser). */
 function untilAborted(signal: AbortSignal | undefined): Promise<never> {
   return new Promise((_, reject) => {
@@ -112,6 +116,21 @@ describe('WorkerPool change notifications', () => {
       { kind: 'lost', workerId: a },
       { kind: 'joined', workerId: a },
     ]);
+  });
+
+  it('does not report an already disconnected worker as lost again', () => {
+    const pool = new WorkerPool();
+    const a = register(pool, 'a');
+    const b = register(pool, 'b');
+    pool.markDisconnected(a);
+    pool.markDisconnected(b);
+    const events: WorkerPoolChange[] = [];
+    pool.subscribe((change) => events.push(change));
+
+    register(pool, 'a');
+    expect(pool.drain(b)).toBe('removed');
+
+    expect(events).toEqual([{ kind: 'joined', workerId: a }]);
   });
 
   it('stops notifying after unsubscribe and isolates throwing listeners', () => {
@@ -239,6 +258,94 @@ describe('SpanPipeline churn tolerance', () => {
     expect(calls).toEqual([`${leaver}:0`, `${stayer}:0`]);
   });
 
+  it('aborts a span when the heartbeat monitor marks its worker disconnected', async () => {
+    const segments = makeSegments(2);
+    const pool = new WorkerPool();
+    const silent = workerId('a-silent');
+    const backup = workerId('b-backup');
+    pool.register({ workerId: silent, tier: WorkerTier.TIER_1, vramMB: 8_400 });
+    pool.register({ workerId: backup, tier: WorkerTier.TIER_3, vramMB: 8_400 });
+    const calls: WorkerId[] = [];
+
+    const executor: SpanExecutor = {
+      execute: async (worker, assignment, signal) => {
+        calls.push(worker);
+        if (worker === silent) {
+          queueMicrotask(() => pool.markDisconnected(silent));
+          return untilAborted(signal);
+        }
+        return spanResult(worker, assignment, segments.length);
+      },
+    };
+
+    const result = await new SpanPipeline(segments, pool, new CheckpointStore(), executor, {
+      maxRetries: 1,
+      retryDelayMs: 0,
+      perSegmentTimeoutMs: HOUR_MS,
+    }).run(makeRequest(segments.length, 0, 'span-heartbeat'));
+
+    expect(result.text).toBe('done');
+    expect(calls).toEqual([silent, backup]);
+    expect(listenerCount(pool)).toBe(0);
+  });
+
+  it('keeps a browser that reconnects mid-span routable and finishes on it', async () => {
+    const segments = makeSegments(2);
+    const pool = new WorkerPool();
+    const only = register(pool, 'only', 8_400);
+    let calls = 0;
+
+    const executor: SpanExecutor = {
+      execute: async (worker, assignment, signal) => {
+        calls += 1;
+        if (calls === 1) {
+          // Same browser, new WebSocket: the old connection's span is gone.
+          queueMicrotask(() => register(pool, 'only', 8_400));
+          return untilAborted(signal);
+        }
+        return spanResult(worker, assignment, segments.length);
+      },
+    };
+
+    const result = await new SpanPipeline(segments, pool, new CheckpointStore(), executor, {
+      maxRetries: 1,
+      retryDelayMs: 0,
+      perSegmentTimeoutMs: HOUR_MS,
+    }).run(makeRequest(segments.length, 0, 'span-reconnect'));
+
+    expect(result.text).toBe('done');
+    expect(calls).toBe(2);
+    expect(pool.get(only)?.status).toBe(WorkerStatus.IDLE);
+  });
+
+  it('lets a draining browser finish its span, then stops using it', async () => {
+    const segments = makeSegments(2);
+    const pool = new WorkerPool();
+    const leaving = workerId('a-leaving');
+    const staying = workerId('b-staying');
+    pool.register({ workerId: leaving, tier: WorkerTier.TIER_1, vramMB: 8_400 });
+    pool.register({ workerId: staying, tier: WorkerTier.TIER_3, vramMB: 8_400 });
+    const calls: WorkerId[] = [];
+
+    const executor: SpanExecutor = {
+      execute: async (worker, assignment) => {
+        calls.push(worker);
+        // The contributor presses stop while the span is running.
+        if (worker === leaving) expect(pool.drain(leaving)).toBe('draining');
+        return spanResult(worker, assignment, segments.length);
+      },
+    };
+    const pipeline = new SpanPipeline(segments, pool, new CheckpointStore(), executor, {
+      maxRetries: 0,
+      retryDelayMs: 0,
+    });
+
+    expect((await pipeline.run(makeRequest(segments.length, 0, 'drain-1'))).text).toBe('done');
+    expect(pool.get(leaving)).toBeUndefined();
+    expect((await pipeline.run(makeRequest(segments.length, 0, 'drain-2'))).text).toBe('done');
+    expect(calls).toEqual([leaving, staying]);
+  });
+
   it('rethrows a worker loss as WorkerLostError when no retry is left', async () => {
     const segments = makeSegments(2);
     const pool = new WorkerPool();
@@ -354,6 +461,31 @@ describe('SpanPipeline churn tolerance', () => {
     expect(result.text).toBe('done');
   });
 
+  it('gives one joining browser to one of two waiting requests and the other waits its turn', async () => {
+    const segments = makeSegments(2);
+    const pool = new WorkerPool();
+    const executor: SpanExecutor = {
+      execute: async (worker, assignment) => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return spanResult(worker, assignment, segments.length);
+      },
+    };
+    const pipeline = new SpanPipeline(segments, pool, new CheckpointStore(), executor, {
+      maxRetries: 0,
+      retryDelayMs: 0,
+      joinWaitMs: 5_000,
+    });
+
+    setTimeout(() => register(pool, 'joiner', 8_400), 10);
+    const results = await Promise.all([
+      pipeline.run(makeRequest(segments.length, 0, 'waiter-a')),
+      pipeline.run(makeRequest(segments.length, 0, 'waiter-b')),
+    ]);
+
+    expect(results.map((result) => result.text)).toEqual(['done', 'done']);
+    expect(listenerCount(pool)).toBe(0);
+  });
+
   it('keeps the old fail-fast behaviour when joinWaitMs is not set', async () => {
     const segments = makeSegments(2);
     const pool = new WorkerPool();
@@ -382,6 +514,27 @@ describe('SpanPipeline churn tolerance', () => {
       joinWaitMs: 30,
     }).run(makeRequest(segments.length, 0, 'join-timeout'))).rejects.toThrow(/No viable route/);
     expect(Date.now() - started).toBeGreaterThanOrEqual(25);
+    expect(listenerCount(pool)).toBe(0);
+  });
+
+  it('keeps the last span failure as the cause of a terminal no-route error', async () => {
+    const segments = makeSegments(2);
+    const pool = new WorkerPool();
+    register(pool, 'only', 8_400);
+    const executor: SpanExecutor = {
+      execute: async () => {
+        throw new Error('webgpu device lost');
+      },
+    };
+
+    const failure = await new SpanPipeline(segments, pool, new CheckpointStore(), executor, {
+      maxRetries: 1,
+      retryDelayMs: 0,
+    }).run(makeRequest(segments.length, 0, 'cause')).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toMatch(/No viable route/);
+    expect(((failure as Error).cause as Error).message).toBe('webgpu device lost');
   });
 
   it('ignores pool changes that still leave no route while waiting for a join', async () => {
