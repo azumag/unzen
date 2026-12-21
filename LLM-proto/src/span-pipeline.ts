@@ -26,9 +26,10 @@ import {
   type SegmentConfig,
   type InferenceRequestId,
   InferenceStatus,
+  WorkerStatus,
 } from './types.js';
 import type { SpanAssignment, SpanResult } from './protocol.js';
-import { WorkerPool } from './worker-pool.js';
+import { WorkerPool, watchWorkerLoss } from './worker-pool.js';
 import { CheckpointStore } from './checkpoint.js';
 import {
   SpanRouter,
@@ -42,7 +43,7 @@ import {
 } from './final-output-snapshot.js';
 import { snapshotSpanResultRoot } from './worker-result-root-snapshot.js';
 import { MAX_TIMER_DELAY_MS, withAbortableTimeout, delay } from './pipeline-utils.js';
-import { SegmentTimeoutError } from './errors.js';
+import { SegmentTimeoutError, WorkerLostError } from './errors.js';
 
 /**
  * Executes a span of contiguous segments on a single browser worker.
@@ -62,12 +63,30 @@ export interface SpanExecutor {
 }
 
 export interface SpanPipelineOptions {
-  /** Maximum retry attempts after the initial route (default: 2). */
+  /**
+   * Maximum consecutive retries that make no checkpoint progress (default: 2).
+   *
+   * Browser workers leave at any time. A failure after the route committed a
+   * newer checkpoint resets this budget, so a long request survives one
+   * departure per span instead of failing on the third departure overall.
+   * Termination is still bounded: every reset moves the resume boundary at
+   * least one segment forward (Petals uses the same rule: keep retrying while
+   * the client makes progress). See docs/worker-churn-tolerance.md.
+   */
   readonly maxRetries: number;
   /** Timeout per span execution in ms. Scales with span size. */
   readonly perSegmentTimeoutMs: number;
   /** Delay between retry attempts when routing fails (ms). */
   readonly retryDelayMs: number;
+  /**
+   * When no viable route exists, wait up to this long for a browser to join
+   * (or a busy one to free up) before counting the attempt as failed. Any
+   * pool change re-checks the route at once, so a newly opened tab rescues
+   * the request without polling. Unset/0 keeps the fixed `retryDelayMs`
+   * behaviour. Artifact download time on a cold browser is part of what this
+   * wait has to cover, so production values are seconds to minutes.
+   */
+  readonly joinWaitMs?: number;
   /**
    * Optional manifest-backed browser cache inventory. The router prefers
    * contiguous resident artifacts, and successful execution commits the span
@@ -145,6 +164,7 @@ function resolveSpanPipelineOptions(options: unknown): SpanPipelineOptions {
   const capturedMaxRetries = readOwnEnumerableOption(source, 'maxRetries');
   const capturedPerSegmentTimeoutMs = readOwnEnumerableOption(source, 'perSegmentTimeoutMs');
   const capturedRetryDelayMs = readOwnEnumerableOption(source, 'retryDelayMs');
+  const joinWaitMs = readOwnEnumerableOption(source, 'joinWaitMs');
 
   const maxRetries = capturedMaxRetries === undefined
     ? DEFAULT_OPTIONS.maxRetries
@@ -173,20 +193,25 @@ function resolveSpanPipelineOptions(options: unknown): SpanPipelineOptions {
   if (retryDelayMs > MAX_TIMER_DELAY_MS) {
     throw new RangeError(`SpanPipeline retryDelayMs must not exceed ${MAX_TIMER_DELAY_MS}ms`);
   }
+  if (joinWaitMs !== undefined) {
+    if (!isNonNegativeFiniteNumber(joinWaitMs)) {
+      throw new TypeError('SpanPipeline joinWaitMs must be a non-negative finite number');
+    }
+    if (joinWaitMs > MAX_TIMER_DELAY_MS) {
+      throw new RangeError(`SpanPipeline joinWaitMs must not exceed ${MAX_TIMER_DELAY_MS}ms`);
+    }
+  }
 
   const artifactResidencyLedger = readOwnEnumerableOption(source, 'artifactResidencyLedger');
-  return artifactResidencyLedger === undefined
-    ? {
-        maxRetries,
-        perSegmentTimeoutMs,
-        retryDelayMs,
-      }
-    : {
-        maxRetries,
-        perSegmentTimeoutMs,
-        retryDelayMs,
-        artifactResidencyLedger,
-      };
+  // Optional fields are only present when supplied so the resolved envelope
+  // stays identical for existing callers.
+  return {
+    maxRetries,
+    perSegmentTimeoutMs,
+    retryDelayMs,
+    ...(joinWaitMs === undefined ? {} : { joinWaitMs }),
+    ...(artifactResidencyLedger === undefined ? {} : { artifactResidencyLedger }),
+  };
 }
 
 function captureSpanRunEnvelope(
@@ -321,17 +346,27 @@ export class SpanPipeline {
       this.options.artifactResidencyLedger,
     );
 
-    for (let attempt = 0; attempt <= this.options.maxRetries; attempt++) {
-      const route = router.computeRoute(resumeSegment);
-      if (!route || route.length === 0) {
-        if (attempt < this.options.maxRetries) {
-          await delay(this.options.retryDelayMs);
-          continue;
+    const joinWaitMs = this.options.joinWaitMs ?? 0;
+    // Counts consecutive attempts that ended without committing a newer
+    // checkpoint. Progress resets it; see SpanPipelineOptions.maxRetries.
+    let failuresWithoutProgress = 0;
+
+    for (;;) {
+      let route = router.computeRoute(resumeSegment);
+      if (!hasRoute(route) && joinWaitMs > 0) {
+        route = await this.waitForRoute(router, resumeSegment, joinWaitMs);
+      }
+      if (!hasRoute(route)) {
+        failuresWithoutProgress += 1;
+        if (failuresWithoutProgress > this.options.maxRetries) {
+          throw new SpanPipelineError(
+            `No viable route for unfinished suffix starting at segment ${resumeSegment}`,
+            run.requestId,
+          );
         }
-        throw new SpanPipelineError(
-          `No viable route for unfinished suffix starting at segment ${resumeSegment}`,
-          run.requestId,
-        );
+        // With joinWaitMs the wait for a join already happened above.
+        if (joinWaitMs === 0) await delay(this.options.retryDelayMs);
+        continue;
       }
 
       // Effective deadlines are route-derived coordinator configuration, not
@@ -349,28 +384,62 @@ export class SpanPipeline {
           resumeCheckpoint,
         );
       } catch (error) {
-        if (attempt >= this.options.maxRetries) {
-          throw error;
-        }
-
         // A route may have completed one or more spans before a later worker
         // failed. Keep the newest validated boundary and retry only after it.
         const latest = this.checkpointStore.latest(
           run.requestId,
           run.totalSegments - 2,
         );
-        if (
-          latest !== undefined &&
-          (resumeCheckpoint === undefined || latest.segmentIndex >= resumeCheckpoint.segmentIndex)
-        ) {
+        const advanced = latest !== undefined &&
+          (resumeCheckpoint === undefined || latest.segmentIndex > resumeCheckpoint.segmentIndex);
+        if (advanced) {
           resumeCheckpoint = latest;
           resumeSegment = latest.segmentIndex + 1;
           request.currentSegment = resumeSegment;
+          failuresWithoutProgress = 0;
+        } else {
+          failuresWithoutProgress += 1;
+        }
+        if (failuresWithoutProgress > this.options.maxRetries) {
+          throw error;
         }
       }
     }
+  }
 
-    throw new SpanPipelineError('Route execution exhausted all retries', run.requestId);
+  /**
+   * Re-check the route on every pool change (join, revive, a busy worker
+   * freeing up) until one exists or `waitMs` elapses. Losses cannot create a
+   * route, so they are ignored. Returns null on timeout.
+   */
+  private async waitForRoute(
+    router: SpanRouter,
+    resumeSegment: number,
+    waitMs: number,
+  ): Promise<Route | null> {
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      const route = router.computeRoute(resumeSegment);
+      if (hasRoute(route)) return route;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return null;
+      await this.nextUsefulPoolChange(remaining);
+    }
+  }
+
+  private nextUsefulPoolChange(timeoutMs: number): Promise<void> {
+    return new Promise((resolve) => {
+      let unsubscribe: () => void = () => {};
+      const done = (): void => {
+        clearTimeout(timer);
+        unsubscribe();
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      unsubscribe = this.workerPool.subscribe((change) => {
+        if (change.kind !== 'lost') done();
+      });
+    });
   }
 
   private assertFiniteRouteTimeouts(
@@ -412,6 +481,20 @@ export class SpanPipeline {
         : this.checkpointStore.get(run.requestId, route[i - 1].endSegment);
 
       this.assertInputCheckpoint(run.requestId, span, checkpoint);
+
+      // The route was computed before earlier spans ran. A browser routed for
+      // a later span may have left (or been taken by another request) since.
+      // Reroute from the newest checkpoint without blaming the worker; the
+      // failure is free when earlier spans of this route made progress.
+      const assigned = this.workerPool.get(span.workerId);
+      if (assigned === undefined || assigned.status !== WorkerStatus.IDLE) {
+        throw new SpanPipelineError(
+          `worker ${span.workerId} is no longer available for span ` +
+          `${span.startSegment}..${span.endSegment}`,
+          run.requestId,
+        );
+      }
+
       const assignment: SpanAssignment = {
         requestId: run.requestId,
         segments: spanSegments,
@@ -661,17 +744,31 @@ export class SpanPipeline {
     timeoutMs: number,
   ): Promise<SpanResult> {
     const label = `Span [${assignment.segments[0].index}-${assignment.segments[assignment.segments.length - 1].index}]`;
+    // Churn tolerance: a closed tab or heartbeat timeout reported to the pool
+    // aborts the span now instead of after `timeoutMs` (spanSize × per-segment
+    // timeout, often a minute or more). Lampas relies on a 3 s transport idle
+    // timeout for the same purpose; here the transport owner calls
+    // unregister()/markDisconnected() and the signal follows.
+    const loss = watchWorkerLoss(this.workerPool, workerId);
     return withAbortableTimeout(
       (signal) => this.executor.execute(workerId, assignment, signal),
       timeoutMs,
       label,
+      loss.signal,
     ).catch((error: unknown) => {
+      if (loss.lost()) {
+        throw new WorkerLostError(`${label}: worker ${workerId} left before returning a result`);
+      }
       if (error instanceof SegmentTimeoutError) {
         throw new SegmentTimeoutError(`${label} timed out after ${timeoutMs}ms`);
       }
       throw error;
-    });
+    }).finally(() => loss.dispose());
   }
+}
+
+function hasRoute(route: Route | null | undefined): route is Route {
+  return route !== null && route !== undefined && route.length > 0;
 }
 
 export class SpanPipelineError extends Error {

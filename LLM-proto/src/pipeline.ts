@@ -22,7 +22,7 @@ import {
   InferenceStatus,
 } from './types.js';
 import type { SegmentAssignment, SegmentResult } from './protocol.js';
-import { WorkerPool } from './worker-pool.js';
+import { WorkerPool, watchWorkerLoss } from './worker-pool.js';
 import { CheckpointStore } from './checkpoint.js';
 import { snapshotSpanSegments } from './span-router.js';
 import {
@@ -31,6 +31,7 @@ import {
 } from './final-output-snapshot.js';
 import { snapshotSegmentResultRoot } from './worker-result-root-snapshot.js';
 import { MAX_TIMER_DELAY_MS, withAbortableTimeout, delay } from './pipeline-utils.js';
+import { WorkerLostError } from './errors.js';
 
 /**
  * Abstracts segment execution on a browser worker.
@@ -589,11 +590,21 @@ export class Pipeline {
   ): Promise<SegmentResult> {
     // Issue #103: the timeout must abort the underlying execution, not just
     // orphan the promise, so the worker receives the signal via the executor.
+    // Churn tolerance: the worker-loss signal ends the attempt as soon as the
+    // pool reports the browser gone, instead of after segmentTimeoutMs.
+    const label = `Segment ${assignment.segment.index}`;
+    const loss = watchWorkerLoss(this.workerPool, workerId);
     return withAbortableTimeout(
       (signal) => this.executor.execute(workerId, assignment, { signal }),
       this.options.segmentTimeoutMs,
-      `Segment ${assignment.segment.index}`,
-    );
+      label,
+      loss.signal,
+    ).catch((error: unknown) => {
+      if (loss.lost()) {
+        throw new WorkerLostError(`${label}: worker ${workerId} left before returning a result`);
+      }
+      throw error;
+    }).finally(() => loss.dispose());
   }
 }
 

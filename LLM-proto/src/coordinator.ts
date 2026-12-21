@@ -24,7 +24,7 @@ import type {
   WorkerRegistration,
   CoordinatorMessage,
 } from './protocol.js';
-import { WorkerPool } from './worker-pool.js';
+import { WorkerPool, type DrainOutcome } from './worker-pool.js';
 import { CheckpointStore } from './checkpoint.js';
 import { Pipeline, type SegmentExecutor } from './pipeline.js';
 import {
@@ -238,6 +238,16 @@ export class Coordinator {
     return this.workerPool.heartbeat(workerId);
   }
 
+  /**
+   * Graceful leave (`worker:leaving`): stop giving the worker new work and
+   * remove it once its current segment ends. In-flight work on a worker that
+   * is removed abruptly (removeWorker / heartbeat timeout) is aborted by the
+   * pipeline's worker-loss signal and resumed from the last checkpoint.
+   */
+  drainWorker(workerId: WorkerId): DrainOutcome {
+    return this.workerPool.drain(workerId);
+  }
+
   /** Remove a worker (e.g., on WebSocket close). */
   removeWorker(workerId: WorkerId): void {
     this.workerPool.unregister(workerId);
@@ -312,6 +322,9 @@ export class Coordinator {
           type: 'heartbeat:ack',
           payload: { timestamp: Date.now() },
         };
+      case 'worker:leaving':
+        this.drainWorker(snapshot.payload.workerId);
+        return null;
       case 'segment:result':
       case 'segment:failed':
         // These are handled via the SegmentExecutor's Promise resolution.

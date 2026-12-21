@@ -8,6 +8,12 @@
  *
  * Selection prioritizes lower-tier (more stable) workers first.
  * Heartbeat monitoring detects disconnected workers for cleanup.
+ *
+ * Churn tolerance (docs/worker-churn-tolerance.md): browsers join and leave
+ * while requests run. `subscribe()` lets pipelines react to a join or a loss
+ * immediately instead of polling or waiting for a segment timeout, and
+ * `drain()` is the graceful leave used when a contributor presses stop or the
+ * tab is being hidden: no new work, finish the current span, then leave.
  */
 
 import {
@@ -26,13 +32,78 @@ function describeRuntimeValue(value: unknown): string {
   return String(value);
 }
 
+/**
+ * A membership change reported by pool methods.
+ *
+ * - `joined`: a worker registered, or a disconnected worker came back via
+ *   heartbeat. It is IDLE and routable.
+ * - `available`: a busy worker finished and is IDLE again.
+ * - `lost`: the worker can no longer deliver in-flight work (unregistered,
+ *   marked disconnected, or replaced by a re-registration on a new
+ *   connection). Pipelines abort the span it was running.
+ *
+ * Writes through a live `WorkerInfo` view bypass notifications; only pool
+ * methods report changes, which is what the transport/heartbeat layer uses.
+ */
+export interface WorkerPoolChange {
+  readonly kind: 'joined' | 'available' | 'lost';
+  readonly workerId: WorkerId;
+}
+
+export type WorkerPoolListener = (change: WorkerPoolChange) => void;
+
+/** Outcome of `WorkerPool.drain()`. */
+export type DrainOutcome = 'removed' | 'draining' | 'unknown';
+
 export class WorkerPool {
   private readonly workers = new Map<WorkerId, WorkerInfo>();
   private readonly workerViews = new WeakMap<WorkerInfo, WorkerInfo>();
+  private readonly listeners = new Set<WorkerPoolListener>();
+  /** Busy workers that asked to leave once their current span finishes. */
+  private readonly draining = new Set<WorkerId>();
+
+  /**
+   * Receive membership changes synchronously after each pool mutation.
+   * Returns an unsubscribe function. A throwing listener is isolated so one
+   * consumer cannot block pool bookkeeping or starve other listeners.
+   */
+  subscribe(listener: WorkerPoolListener): () => void {
+    if (typeof listener !== 'function') {
+      throw new TypeError('WorkerPool listener must be a function');
+    }
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /**
+   * Graceful leave. An idle (or already disconnected) worker is removed now.
+   * A busy worker keeps its current span, receives no new work, and is
+   * removed instead of becoming idle when that span ends.
+   */
+  drain(id: WorkerId): DrainOutcome {
+    const stableId = workerId(id);
+    const worker = this.workers.get(stableId);
+    if (!worker) return 'unknown';
+    if (worker.status !== WorkerStatus.BUSY) {
+      this.remove(stableId);
+      return 'removed';
+    }
+    this.draining.add(stableId);
+    return 'draining';
+  }
 
   /** Register a new worker. Returns a guarded live WorkerInfo view. */
   register(registration: WorkerRegistration): WorkerInfo {
     const validated = this.validateRegistration(registration);
+    // Re-registration means a new connection: whatever the old record was
+    // running can no longer be delivered, and a pending drain belonged to
+    // the old connection.
+    if (this.workers.has(validated.workerId)) {
+      this.draining.delete(validated.workerId);
+      this.emit('lost', validated.workerId);
+    }
 
     const info: WorkerInfo = {
       id: validated.workerId,
@@ -42,12 +113,13 @@ export class WorkerPool {
       lastHeartbeat: Date.now(),
     };
     this.workers.set(validated.workerId, info);
+    this.emit('joined', validated.workerId);
     return this.viewOf(info);
   }
 
   /** Remove a worker from the pool. Returns true if the worker existed. */
   unregister(id: WorkerId): boolean {
-    return this.workers.delete(workerId(id));
+    return this.remove(workerId(id));
   }
 
   /** Update heartbeat timestamp. Returns false if worker is unknown. */
@@ -59,6 +131,7 @@ export class WorkerPool {
     // Reconnect if previously marked as disconnected
     if (worker.status === WorkerStatus.DISCONNECTED) {
       worker.status = WorkerStatus.IDLE;
+      this.emit('joined', stableId);
     }
     return true;
   }
@@ -109,8 +182,14 @@ export class WorkerPool {
     const stableId = workerId(id);
     const worker = this.workers.get(stableId);
     if (!worker) return;
+    if (this.draining.has(stableId)) {
+      // The drained worker finished its last span: leave instead of idling.
+      this.remove(stableId);
+      return;
+    }
     worker.status = WorkerStatus.IDLE;
     worker.currentSegment = undefined;
+    this.emit('available', stableId);
   }
 
   /**
@@ -136,8 +215,15 @@ export class WorkerPool {
     const stableId = workerId(id);
     const worker = this.workers.get(stableId);
     if (!worker) return;
+    if (this.draining.has(stableId)) {
+      // It was leaving anyway; do not keep a record a heartbeat could revive.
+      this.remove(stableId);
+      return;
+    }
+    if (worker.status === WorkerStatus.DISCONNECTED) return;
     worker.status = WorkerStatus.DISCONNECTED;
     worker.currentSegment = undefined;
+    this.emit('lost', stableId);
   }
 
   /** Get a guarded live worker view by ID. */
@@ -164,6 +250,26 @@ export class WorkerPool {
   *allWorkers(): IterableIterator<WorkerInfo> {
     for (const worker of this.workers.values()) {
       yield this.viewOf(worker);
+    }
+  }
+
+  private remove(stableId: WorkerId): boolean {
+    this.draining.delete(stableId);
+    const removed = this.workers.delete(stableId);
+    if (removed) this.emit('lost', stableId);
+    return removed;
+  }
+
+  private emit(kind: WorkerPoolChange['kind'], id: WorkerId): void {
+    const change: WorkerPoolChange = Object.freeze({ kind, workerId: id });
+    // Snapshot so a listener that unsubscribes during dispatch is safe.
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(change);
+      } catch {
+        // Listener faults are the consumer's problem; pool state is already
+        // committed and other consumers must still hear about the change.
+      }
     }
   }
 
@@ -370,4 +476,43 @@ export class WorkerPool {
       );
     }
   }
+}
+
+/** Handle returned by `watchWorkerLoss`. */
+export interface WorkerLossWatch {
+  /** Aborted as soon as the worker is lost (or immediately if it already is). */
+  readonly signal: AbortSignal;
+  /** True once the watched worker was lost. */
+  lost(): boolean;
+  /** Stop listening. Always call once the execution settles. */
+  dispose(): void;
+}
+
+/**
+ * Abort signal tied to one worker's membership. Pipelines pass it as the
+ * external signal of `withAbortableTimeout`, so a span or segment stops the
+ * moment the transport/heartbeat layer reports the worker gone, rather than
+ * after the (much longer) execution timeout. A worker that is already absent
+ * or disconnected yields an already-aborted signal.
+ */
+export function watchWorkerLoss(pool: WorkerPool, id: WorkerId): WorkerLossWatch {
+  const stableId = workerId(id);
+  const controller = new AbortController();
+  const current = pool.get(stableId);
+  let unsubscribe: () => void = () => {};
+  if (current === undefined || current.status === WorkerStatus.DISCONNECTED) {
+    controller.abort();
+  } else {
+    unsubscribe = pool.subscribe((change) => {
+      if (change.kind === 'lost' && change.workerId === stableId) {
+        unsubscribe();
+        controller.abort();
+      }
+    });
+  }
+  return {
+    signal: controller.signal,
+    lost: () => controller.signal.aborted,
+    dispose: () => unsubscribe(),
+  };
 }

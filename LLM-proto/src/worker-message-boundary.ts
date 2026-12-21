@@ -2,6 +2,7 @@ import type {
   SegmentFailedMessage,
   SegmentResultMessage,
   WorkerHeartbeatMessage,
+  WorkerLeavingMessage,
   WorkerMessage,
   WorkerRegisterMessage,
 } from './protocol.js';
@@ -99,6 +100,18 @@ function snapshotHeartbeat(payloadValue: unknown): WorkerHeartbeatMessage {
   });
 }
 
+function snapshotLeaving(payloadValue: unknown): WorkerLeavingMessage {
+  const payload = requirePayload(payloadValue, 'worker:leaving');
+  const capturedWorkerId = payload.workerId;
+
+  return Object.freeze({
+    type: 'worker:leaving',
+    payload: Object.freeze({
+      workerId: requireWorkerId(capturedWorkerId),
+    }),
+  });
+}
+
 function snapshotSegmentResult(payloadValue: unknown): SegmentResultMessage {
   const payload = requirePayload(payloadValue, 'segment:result');
   const capturedRequestId = payload.requestId;
@@ -175,6 +188,10 @@ export function snapshotWorkerMessage(message: unknown): WorkerMessage {
     case 'worker:heartbeat': {
       const payload = message.payload;
       return snapshotHeartbeat(payload);
+    }
+    case 'worker:leaving': {
+      const payload = message.payload;
+      return snapshotLeaving(payload);
     }
     case 'segment:result': {
       const payload = message.payload;
