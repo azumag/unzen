@@ -222,7 +222,10 @@ describe('SpanPipeline nearest-checkpoint resume', () => {
       // The first suffix failure follows checkpoint progress and does not use
       // the retry budget (docs/worker-churn-tolerance.md). Both browsers end up
       // isolated, so the terminal error is the missing route for the suffix.
-    ).run(request)).rejects.toThrow(/No viable route for unfinished suffix starting at segment 2/);
+    ).run(request)).rejects.toMatchObject({
+      message: expect.stringMatching(/No viable route for unfinished suffix starting at segment 2/),
+      cause: expect.objectContaining({ message: 'suffix unavailable' }),
+    });
 
     expect(store.size).toBe(0);
     expect(request.status).toBe(InferenceStatus.FAILED);

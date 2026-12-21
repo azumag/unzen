@@ -29,7 +29,7 @@ import {
   WorkerStatus,
 } from './types.js';
 import type { SpanAssignment, SpanResult } from './protocol.js';
-import { WorkerPool } from './worker-pool.js';
+import { WorkerPool, withWorkerLossTimeout } from './worker-pool.js';
 import { CheckpointStore } from './checkpoint.js';
 import {
   SpanRouter,
@@ -42,7 +42,7 @@ import {
   type FinalOutputSnapshot,
 } from './final-output-snapshot.js';
 import { snapshotSpanResultRoot } from './worker-result-root-snapshot.js';
-import { MAX_TIMER_DELAY_MS, withWorkerLossTimeout, delay } from './pipeline-utils.js';
+import { MAX_TIMER_DELAY_MS, delay } from './pipeline-utils.js';
 import { SegmentTimeoutError, WorkerLostError } from './errors.js';
 
 /**
@@ -365,9 +365,10 @@ export class SpanPipeline {
         // in the same synchronous run that reaches markBusy() in executeRoute,
         // so a concurrent request waiting for the same new browser cannot
         // take it in between. Losses cannot create a route and are ignored.
-        const deadline = Date.now() + joinWaitMs;
-        while (!hasRoute(route) && Date.now() < deadline) {
-          await this.nextUsefulPoolChange(deadline - Date.now());
+        // Monotonic clock: a wall-clock jump must not stretch the wait.
+        const deadline = performance.now() + joinWaitMs;
+        while (!hasRoute(route) && performance.now() < deadline) {
+          await this.nextUsefulPoolChange(deadline - performance.now());
           route = router.computeRoute(resumeSegment);
         }
       }

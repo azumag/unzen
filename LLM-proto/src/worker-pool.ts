@@ -24,6 +24,8 @@ import {
   WorkerTier,
 } from './types.js';
 import type { WorkerRegistration } from './protocol.js';
+import { WorkerLostError } from './errors.js';
+import { withAbortableTimeout } from './pipeline-utils.js';
 
 function describeRuntimeValue(value: unknown): string {
   if (value === null) return 'null';
@@ -521,4 +523,33 @@ export function watchWorkerLoss(pool: WorkerPool, id: WorkerId): WorkerLossWatch
     lost: () => controller.signal.aborted,
     dispose: () => unsubscribe(),
   };
+}
+
+/**
+ * `withAbortableTimeout` that also stops when the worker leaves the pool.
+ *
+ * Churn tolerance (docs/worker-churn-tolerance.md): a closed tab or a
+ * heartbeat timeout reported to the pool aborts the execution at once instead
+ * of after `timeoutMs`, which for a span is spanSize × per-segment timeout.
+ * Lampas relies on a 3 s transport idle timeout for the same purpose; here the
+ * transport owner calls unregister()/markDisconnected() and the signal
+ * follows. The loss is surfaced as a retryable WorkerLostError so it is never
+ * confused with caller cancellation (AbortError → UserCancellation).
+ */
+export function withWorkerLossTimeout<T>(
+  pool: WorkerPool,
+  workerId: WorkerId,
+  factory: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  const loss = watchWorkerLoss(pool, workerId);
+  return withAbortableTimeout(factory, timeoutMs, label, loss.signal)
+    .catch((error: unknown) => {
+      if (loss.lost()) {
+        throw new WorkerLostError(`${label}: worker ${workerId} left before returning a result`);
+      }
+      throw error;
+    })
+    .finally(() => loss.dispose());
 }

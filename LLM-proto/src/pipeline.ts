@@ -22,7 +22,7 @@ import {
   InferenceStatus,
 } from './types.js';
 import type { SegmentAssignment, SegmentResult } from './protocol.js';
-import { WorkerPool } from './worker-pool.js';
+import { WorkerPool, withWorkerLossTimeout } from './worker-pool.js';
 import { CheckpointStore } from './checkpoint.js';
 import { snapshotSpanSegments } from './span-router.js';
 import {
@@ -30,7 +30,7 @@ import {
   type FinalOutputSnapshot,
 } from './final-output-snapshot.js';
 import { snapshotSegmentResultRoot } from './worker-result-root-snapshot.js';
-import { MAX_TIMER_DELAY_MS, withWorkerLossTimeout, delay } from './pipeline-utils.js';
+import { MAX_TIMER_DELAY_MS, delay } from './pipeline-utils.js';
 import { WorkerLostError } from './errors.js';
 
 /**

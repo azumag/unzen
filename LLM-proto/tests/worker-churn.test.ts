@@ -118,6 +118,20 @@ describe('WorkerPool change notifications', () => {
     ]);
   });
 
+  it('stores the new record before reporting the old connection lost', () => {
+    const pool = new WorkerPool();
+    const a = register(pool, 'a');
+    pool.markBusy(a, 0);
+    const statusAtLoss: Array<WorkerStatus | undefined> = [];
+    pool.subscribe((change) => {
+      if (change.kind === 'lost') statusAtLoss.push(pool.get(a)?.status);
+    });
+
+    register(pool, 'a');
+
+    expect(statusAtLoss).toEqual([WorkerStatus.IDLE]);
+  });
+
   it('does not report an already disconnected worker as lost again', () => {
     const pool = new WorkerPool();
     const a = register(pool, 'a');
@@ -618,6 +632,42 @@ function makeCoordinator(): Coordinator {
     { allowFixtureManifest: true, totalSegments: 1 },
   );
 }
+
+describe('Pipeline reconnect', () => {
+  it('keeps a browser that reconnects mid-segment routable and finishes on it', async () => {
+    const segments = makeSegments(1);
+    const pool = new WorkerPool();
+    const only = register(pool, 'only', 8_400);
+    let calls = 0;
+
+    const executor: SegmentExecutor = {
+      execute: async (worker, assignment, options) => {
+        calls += 1;
+        if (calls === 1) {
+          queueMicrotask(() => register(pool, 'only', 8_400));
+          return untilAborted(options?.signal);
+        }
+        return {
+          requestId: assignment.requestId,
+          segmentIndex: assignment.segment.index,
+          workerId: worker,
+          output: { tokens: [1], text: 'ok' },
+          processingTimeMs: 1,
+        };
+      },
+    };
+
+    const result = await new Pipeline(segments, pool, new CheckpointStore(), executor, {
+      maxRetries: 1,
+      retryDelayMs: 0,
+      segmentTimeoutMs: HOUR_MS,
+    }).run(makeRequest(segments.length, 0, 'pipeline-reconnect'));
+
+    expect(result.text).toBe('ok');
+    expect(calls).toBe(2);
+    expect(pool.get(only)?.status).toBe(WorkerStatus.IDLE);
+  });
+});
 
 describe('Coordinator worker:leaving', () => {
   it('drains the worker named by the message', () => {

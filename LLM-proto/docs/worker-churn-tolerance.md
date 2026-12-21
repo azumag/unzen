@@ -63,7 +63,7 @@ unzen はブラウザを開くだけで参加できることが強みで、参�
   ユーザーのキャンセル（`AbortError` → `UserCancellation`）と取り違えないよう変換する。
   失踪は pool がすでに記録しているので、この場合は `markDisconnected` しない
   （同じブラウザが新しい接続で再登録していたら、その新しい記録を使い続けられるように）。
-  共通部分は `pipeline-utils.ts` の `withWorkerLossTimeout`。
+  共通部分は `worker-pool.ts` の `withWorkerLossTimeout`。
 - **事前確認:** 各 span の開始前に担当 worker が今も idle か確認し、違えば責めずに
   最新 checkpoint から組み直す（他の要求に取られた場合も同じで、二重割り当てを防ぐ）。
 - **進捗連動の再試行:** `maxRetries` は「checkpoint が進まなかった連続失敗の上限」になった。
@@ -78,7 +78,7 @@ unzen はブラウザを開くだけで参加できることが強みで、参�
   待っている別の要求に間で取られることはない。`run()` に取り消し signal はないため、
   待ち時間の最悪値は（進捗リセット回数＋1）×（maxRetries＋1）× `joinWaitMs`。
 - **最後の原因を残す:** ルートが作れずに終わるとき、直前の span の失敗を `cause` に付ける。
-- drain で外れた worker には artifact の常駐記録を残さない。
+- drain 中の worker が最後の span を終えたときは、artifact の常駐記録を付けない。
 
 ### Pipeline（`Coordinator` が使う経路）
 
@@ -109,6 +109,7 @@ unzen はブラウザを開くだけで参加できることが強みで、参�
 - **接続と workerId の結び付け。** `handleWorkerMessage` は接続の識別子を受け取らない。
   偽の `worker:leaving` や `worker:register` で他人の worker を drain したり、実行中の span を
   中断させたりできるので、transport 側で接続と `workerId` を検証する実装が要る（未実装）。
+  再登録が実行中の span を中断するのはこの変更からの新しい挙動なので、公開前にこの検証が前提になる。
 - **ブラウザ側の送信。** `worker:leaving` を `pagehide` / 停止ボタンから送る実装と、
   実際にタブを閉じたときの検知時間の計測は実ブラウザで行う。
 
