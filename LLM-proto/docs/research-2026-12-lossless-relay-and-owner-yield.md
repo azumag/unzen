@@ -8,7 +8,7 @@
 - 2ブラウザ分割 harness（`browser-harness/webgpu-2b-split/runner-v3.js`）は、segment 0 の境界テンソルを **base64 の JSON** にして `POST /api/runs/:id/checkpoint` で Coordinator に送り、segment 1 が同じ JSON を取りにくる。圧縮はしていない。JSON 1件の上限は 16 MiB（`checkpoint-transport-contract.js`）。
 - `src/checkpoint-envelope.ts` は payload バイト列の SHA-256・長さ・TTL で中継の整合を見る。payload の中身の形式は問わない。
 - `AdaptiveChunkDispatcher` には負荷による担当の絞りがすでにある（`gpuBusyRatio` / `cpuBusyRatio` が予算 3% の 75% 以上で span を半分、超えたら割り当てなし）。ただしこれは **Unzen 自身の負荷** の予算で、持ち主がそのPCを使っているかは見ていない。
-- 同時に進んでいる「unzenをブラウザの参加と離脱に強くする」作業は、WorkerPool の drain（停止ボタンや pagehide での穏当な離脱）、失踪の即時検知、進捗に応じた再試行を入れる方針（作業メモで確認、2026-12-21 時点で未 push）。本設計はその仕組みと重ならないようにした（§3.4）。
+- 並行していた「unzenをブラウザの参加と離脱に強くする」作業（#1685、2026-12-23 に main へマージ、[`worker-churn-tolerance.md`](./worker-churn-tolerance.md)）は、WorkerPool の drain（`worker:leaving` による穏当な離脱）、失踪の即時検知、進捗に応じた再試行、参加待ち `joinWaitMs` を入れた。本設計はその仕組みの上に載せた（§3.4）。
 
 ## 1. BloomBee の可逆圧縮（arXiv 2604.21072, 2026-05）
 
@@ -102,19 +102,27 @@ Unzen への当てはめ:
 - `ownerShareScale` が 1 未満の worker は連続する span（rolling）を受け取らない。残りは checkpoint で他の端末に渡る。
 - 点数は span の長さで決まるので、持ち主が作業中の端末は、空いている端末より後回しになる。
 
-### 3.4 「参加と離脱に強くする」作業との関係
+### 3.4 WorkerPool 経路（Pipeline / SpanPipeline）と「参加と離脱」との関係
 
-- 譲るときは **今持っている segment は最後まで終える**。checkpoint がそのまま引き継ぎ点になり、次の segment は既存の checkpoint 再開で他の端末が担当する。途中で投げ出さないので、離脱の仕組みに頼らずに済む。
-- 向こうの作業の **drain（穏当な離脱）とは役割が違う**: drain は「抜けるので新しい仕事を受けない」、譲るは「一時的に受けない。落ち着いたら戻る」。向こうが入ったら、WorkerPool 経路（Pipeline/SpanPipeline）では譲る状態を「戻ってくる drain」として同じ入口に流すのが自然（本PRでは `AdaptiveChunkDispatcher` だけに入れ、WorkerPool 側は向こうのマージ後に合わせる）。
-- critical のまま segment が長く続く場合に途中で手放すか（＝向こうの失踪検知・再試行に乗せるか）は、実ブラウザで1 segment の長さを測ってから決める。
+- 譲るときは **今持っている segment / span は最後まで終える**。checkpoint がそのまま引き継ぎ点になり、次は他の端末が担当する。途中で投げ出さないので、失踪扱い（即中断・再試行）にはしない。
+- #1685 の **drain は「抜けるので新しい仕事を受けない、終わったら削除」**、譲るは **「一時的に受けない、登録とキャッシュは残し、落ち着いたら戻る」**。そこで WorkerPool に drain と対になる `setOwnerYield(id, yielding)` を入れた。
+  - 譲っている worker は `getAvailableWorker` と SpanRouter の候補から外れ、`idleCount` にも数えない（判定は `isAssignable`）。status は IDLE/BUSY のまま変えないので、既存の status の意味は変わらない。
+  - 譲っても `lost` は出さない（手元の span は届けられる）。譲っている間に span が終わっても `available` は出さず、戻ったとき（`setOwnerYield(id, false)`）に IDLE なら `available` を出す。これで `joinWaitMs` で待っている要求が戻った端末にすぐ載る。
+  - SpanPipeline の事前確認も `isAssignable` を使うので、ルート計算の後に後ろの span の担当が譲り始めたら、責めずに最新 checkpoint から組み直す。
+  - 再登録（新しいタブ）と削除で譲る状態は消える。新しいタブは自分の状態を送り直す。切断と heartbeat による復帰では残る（同じタブで、持ち主はまだ作業中のため）。
+  - drain と重なったときは drain が優先する（idle なら即削除、busy なら span の後で削除）。
+  - DurableCoordinator（DO 経路）は別の WorkerRegistry を使い、#1685 の `worker:leaving` もまだ扱っていない。譲る状態もそちらには未配線。
+- 新メッセージ `worker:owner-yield`（payload は `workerId` と `yielding: boolean`）。`Coordinator.handleWorkerMessage` が `setWorkerOwnerYield()` を呼ぶ。`worker:leaving` と同じく、transport が接続と `workerId` を結び付けて検証する前提（未実装、#1685 の文書の「接続と workerId の結び付け」と同じ課題）。
+- WorkerPool 経路は「譲る（0）」だけを扱う。「減らす（0.5）」は span の長さを VRAM で決める SpanRouter に入れると設計が広がるので、`AdaptiveChunkDispatcher` の `ownerShareScale` に限った。必要になったら SpanRouter の `computeMaximumSpan` に倍率を掛ける形で足せる。
+- critical のまま span が長く続く場合に途中で手放すか（＝#1685 の失踪即中断に乗せるか）は、実ブラウザで1 span の長さを測ってから決める。
 
 ### 3.5 残り
 
 | 段階 | 内容 | 状態 |
 |---|---|---|
 | Y1 | 合図からの判定（`classifyOwnerActivity`、`OwnerYieldController`）と dispatcher の `ownerShareScale` | **本PR**（契約テストのみ） |
-| Y2 | ブラウザ側で IdleDetector・PressureObserver・run-timing をつないで heartbeat に載せる（slowdownRatio は新しい実行の値だけ） | 未着手。**実ブラウザ要**（許可の出し方を含む） |
-| Y3 | WorkerPool 経路への反映（参加・離脱の作業の drain と合わせる） | 参加・離脱のPRのマージ待ち |
+| Y2 | ブラウザ側で IdleDetector・PressureObserver・run-timing をつなぎ、heartbeat（dispatcher）と `worker:owner-yield`（WorkerPool 経路）で送る（slowdownRatio は新しい実行の値だけ） | 未着手。**実ブラウザ要**（許可の出し方を含む） |
+| Y3 | WorkerPool 経路への反映（`setOwnerYield` / `isAssignable`、`worker:owner-yield`） | **本PR**（契約テストのみ） |
 | Y4 | 実機で「持ち主の作業が重いとき、Unzen を動かしたままでも体感が落ちないか」を測る（ブラウザのフレーム時間、ゲームの FPS など） | 未着手。**人の手が要る** |
 
 ## 4. 出典

@@ -248,6 +248,14 @@ export class Coordinator {
     return this.workerPool.drain(workerId);
   }
 
+  /**
+   * Owner-first yield (`worker:owner-yield`): stop or resume offering the
+   * worker new work while keeping it registered. See WorkerPool.setOwnerYield.
+   */
+  setWorkerOwnerYield(workerId: WorkerId, yielding: boolean): boolean {
+    return this.workerPool.setOwnerYield(workerId, yielding);
+  }
+
   /** Remove a worker (e.g., on WebSocket close). */
   removeWorker(workerId: WorkerId): void {
     this.workerPool.unregister(workerId);
@@ -324,6 +332,9 @@ export class Coordinator {
         };
       case 'worker:leaving':
         this.drainWorker(snapshot.payload.workerId);
+        return null;
+      case 'worker:owner-yield':
+        this.setWorkerOwnerYield(snapshot.payload.workerId, snapshot.payload.yielding);
         return null;
       case 'segment:result':
       case 'segment:failed':

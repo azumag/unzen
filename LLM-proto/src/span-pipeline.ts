@@ -26,7 +26,6 @@ import {
   type SegmentConfig,
   type InferenceRequestId,
   InferenceStatus,
-  WorkerStatus,
 } from './types.js';
 import type { SpanAssignment, SpanResult } from './protocol.js';
 import { WorkerPool, withWorkerLossTimeout } from './worker-pool.js';
@@ -482,11 +481,12 @@ export class SpanPipeline {
       this.assertInputCheckpoint(run.requestId, span, checkpoint);
 
       // The route was computed before earlier spans ran. A browser routed for
-      // a later span may have left (or been taken by another request) since.
+      // a later span may have left, been taken by another request, or started
+      // yielding to its owner since.
       // Reroute from the newest checkpoint without blaming the worker; the
       // failure is free when earlier spans of this route made progress.
-      const assigned = this.workerPool.get(span.workerId);
-      if (assigned === undefined || assigned.status !== WorkerStatus.IDLE) {
+      // isAssignable is false for an unknown, busy or yielding worker.
+      if (!this.workerPool.isAssignable(span.workerId)) {
         throw new SpanPipelineError(
           `worker ${span.workerId} is no longer available for span ` +
           `${span.startSegment}..${span.endSegment}`,

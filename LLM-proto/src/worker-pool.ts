@@ -38,8 +38,11 @@ function describeRuntimeValue(value: unknown): string {
  * A membership change reported by pool methods.
  *
  * - `joined`: a worker registered, or a disconnected worker came back via
- *   heartbeat. It is IDLE and routable.
- * - `available`: a busy worker finished and is IDLE again.
+ *   heartbeat. It is IDLE; routable unless it is yielding to its owner
+ *   (isAssignable). A yield survives a disconnect and heartbeat revival,
+ *   because it is the same tab whose owner is still busy.
+ * - `available`: a busy worker finished and is IDLE again, or a yielding
+ *   worker resumed while idle (setOwnerYield). Not reported while yielding.
  * - `lost`: the worker can no longer deliver in-flight work (unregistered,
  *   marked disconnected, replaced by a re-registration on a new connection,
  *   or removed after a drain finished). Pipelines abort the span it was
@@ -64,6 +67,13 @@ export class WorkerPool {
   private readonly listeners = new Set<WorkerPoolListener>();
   /** Busy workers that asked to leave once their current span finishes. */
   private readonly draining = new Set<WorkerId>();
+  /**
+   * Workers whose owner is using the device (src/owner-yield.ts share 0).
+   * They stay registered, keep their cached artifacts and current span, but
+   * are not offered new work until they resume. Cleared by re-registration
+   * (the new tab reports its own state) and by removal.
+   */
+  private readonly yielding = new Set<WorkerId>();
 
   /**
    * Receive membership changes synchronously after each pool mutation.
@@ -97,12 +107,41 @@ export class WorkerPool {
     return 'draining';
   }
 
+  /**
+   * Owner-first yield: the temporary counterpart of drain(). Returns false
+   * for an unknown worker. Resuming an idle worker reports `available`, so a
+   * request waiting with joinWaitMs reroutes onto it. Yielding never reports
+   * `lost`: the worker can still deliver the span it holds.
+   */
+  setOwnerYield(id: WorkerId, yielding: boolean): boolean {
+    if (typeof yielding !== 'boolean') {
+      throw new TypeError('WorkerPool.setOwnerYield yielding must be a boolean');
+    }
+    const stableId = workerId(id);
+    const worker = this.workers.get(stableId);
+    if (!worker) return false;
+    if (yielding) {
+      this.yielding.add(stableId);
+    } else if (this.yielding.delete(stableId) && worker.status === WorkerStatus.IDLE) {
+      this.emit('available', stableId);
+    }
+    return true;
+  }
+
+  /** True when the worker is idle and may be offered new work now. */
+  isAssignable(id: WorkerId): boolean {
+    const stableId = workerId(id);
+    const worker = this.workers.get(stableId);
+    return worker !== undefined && this.isAssignableRecord(worker);
+  }
+
   /** Register a new worker. Returns a guarded live WorkerInfo view. */
   register(registration: WorkerRegistration): WorkerInfo {
     const validated = this.validateRegistration(registration);
     const previous = this.workers.get(validated.workerId);
-    // A pending drain belonged to the old connection.
+    // A pending drain or yield belonged to the old connection.
     this.draining.delete(validated.workerId);
+    this.yielding.delete(validated.workerId);
 
     const info: WorkerInfo = {
       id: validated.workerId,
@@ -152,7 +191,7 @@ export class WorkerPool {
     let best: WorkerInfo | null = null;
 
     for (const worker of this.workers.values()) {
-      if (worker.status !== WorkerStatus.IDLE) continue;
+      if (!this.isAssignableRecord(worker)) continue;
       if (worker.vramMB < requiredVramMB) continue;
 
       if (!best) {
@@ -194,7 +233,9 @@ export class WorkerPool {
     }
     worker.status = WorkerStatus.IDLE;
     worker.currentSegment = undefined;
-    this.emit('available', stableId);
+    // A yielding worker is idle but not offered work; setOwnerYield(false)
+    // reports `available` when it resumes.
+    if (!this.yielding.has(stableId)) this.emit('available', stableId);
   }
 
   /**
@@ -246,7 +287,7 @@ export class WorkerPool {
   get idleCount(): number {
     let count = 0;
     for (const worker of this.workers.values()) {
-      if (worker.status === WorkerStatus.IDLE) count++;
+      if (this.isAssignableRecord(worker)) count++;
     }
     return count;
   }
@@ -258,8 +299,13 @@ export class WorkerPool {
     }
   }
 
+  private isAssignableRecord(worker: WorkerInfo): boolean {
+    return worker.status === WorkerStatus.IDLE && !this.yielding.has(worker.id);
+  }
+
   private remove(stableId: WorkerId): boolean {
     this.draining.delete(stableId);
+    this.yielding.delete(stableId);
     const worker = this.workers.get(stableId);
     if (worker === undefined) return false;
     this.workers.delete(stableId);
