@@ -127,7 +127,7 @@ environment metadata、artifact locator、SHA-256、verifier、freshnessを持�
 | Protocol | `src/protocol.ts` | Coordinator-Worker message contract |
 | Model Manifest | `src/model-manifest.ts` | versioned `SegmentedModelManifest` + manifest digest (#102)。segment geometryの唯一のsource of truth |
 | Model Manifest Validator | `src/model-manifest-validator.ts` | 起動時fail-fast検証。placeholder hash・fixture manifestをreject (#102) |
-| WorkerPool | `src/worker-pool.ts` | Worker登録・heartbeat・選択・状態管理 |
+| WorkerPool | `src/worker-pool.ts` | Worker登録・heartbeat・選択・状態管理。参加/離脱の通知（`subscribe`）、穏当な離脱（`drain`）、離脱で即中断する`watchWorkerLoss`（[`docs/worker-churn-tolerance.md`](./docs/worker-churn-tolerance.md)） |
 | CheckpointStore | `src/checkpoint.ts` | checkpointの保存・取得 |
 | Pipeline | `src/pipeline.ts` | 1 segment / 1 Workerのpipeline |
 | SpanRouter | `src/span-router.ts` | 連続segmentを一つのWorkerへ割り当てるroute計算 |
@@ -349,6 +349,7 @@ contract gateが揃っていても、実provider・実tax filing・実browser ar
 | [`docs/evidence-readiness.md`](./docs/evidence-readiness.md) | evidence levelとreadiness規約 | #108で導入、gate移行#101で適用 |
 | [`docs/model-manifest.md`](./docs/model-manifest.md) | `SegmentedModelManifest` / validator | #102で導入 |
 | [`docs/research-2026-12-dispatch-and-coded-privacy.md`](./docs/research-2026-12-dispatch-and-coded-privacy.md) | WebGPU呼び出し負荷の計測・削減と符号化分散の取り込み設計 | 設計＋契約テストのみ、実ブラウザ未検証 |
+| [`docs/worker-churn-tolerance.md`](./docs/worker-churn-tolerance.md) | ブラウザの参加と離脱への耐性: 離脱で即中断、進捗連動の再試行、参加待ち、`worker:leaving`による穏当な離脱 | 設計＋契約テストのみ、実ブラウザ未検証 |
 | [`docs/2b-two-worker-prototype.md`](./docs/2b-two-worker-prototype.md) | 2B / 2-worker milestone | contract harnessあり + 単一ワーカーWebGPU実測記録（2026-08-06） |
 | [`docs/adaptive-chunk-dispatcher.md`](./docs/adaptive-chunk-dispatcher.md) | adaptive dispatcher | simulated logicあり |
 | [`docs/webgpu-30b-partial-inference-feasibility.md`](./docs/webgpu-30b-partial-inference-feasibility.md) | 30B partial inferenceの判定項目 | metadata gateあり、実browser検証は別 |

@@ -45,6 +45,7 @@ export interface SegmentAssignment {
 export type WorkerMessage =
   | WorkerRegisterMessage
   | WorkerHeartbeatMessage
+  | WorkerLeavingMessage
   | SegmentResultMessage
   | SegmentFailedMessage;
 
@@ -58,6 +59,20 @@ export interface WorkerHeartbeatMessage {
   readonly payload: {
     readonly workerId: WorkerId;
     readonly timestamp: number;
+  };
+}
+
+/**
+ * Graceful leave: the contributor pressed stop, or the page is being hidden
+ * (`pagehide`). The Coordinator drains the worker: no new work, its current
+ * segment may finish, then it is removed. Like `worker:heartbeat`, the
+ * transport must bind the connection to `workerId` so one browser cannot
+ * drain another. See docs/worker-churn-tolerance.md.
+ */
+export interface WorkerLeavingMessage {
+  readonly type: 'worker:leaving';
+  readonly payload: {
+    readonly workerId: WorkerId;
   };
 }
 

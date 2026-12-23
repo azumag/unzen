@@ -107,6 +107,20 @@ export class SegmentTimeoutError extends UnzenError {
   }
 }
 
+/**
+ * The worker running a segment/span left the pool (tab closed, heartbeat
+ * timeout, re-registration on a new connection) before it returned a result.
+ * The in-flight execution was aborted as soon as the pool reported the loss,
+ * instead of waiting for the segment timeout. Retryable from the last
+ * checkpoint; see docs/worker-churn-tolerance.md.
+ */
+export class WorkerLostError extends UnzenError {
+  constructor(message: string) {
+    super(message, ErrorCode.WorkerDisconnected);
+    this.name = 'WorkerLostError';
+  }
+}
+
 /** The overall request deadline was exceeded. */
 export class DeadlineError extends UnzenError {
   constructor(message: string) {
