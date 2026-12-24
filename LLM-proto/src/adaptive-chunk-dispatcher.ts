@@ -30,6 +30,15 @@ export interface WorkerTelemetry {
   readonly checkpointBytesPerSecond: number;
   readonly failureRate: number;
   readonly heartbeatJitterMs: number;
+  /**
+   * Share of its normal span the device may take while its owner is using the
+   * machine (src/owner-yield.ts: 1 full, 0.5 reduced, 0 yield). Optional so
+   * existing telemetry keeps its meaning: absent means 1. Any value above 0
+   * still allows at least one segment (span lengths are clamped up to 1).
+   * Kept separate from gpuBusyRatio/cpuBusyRatio, which measure Unzen's own
+   * load budget.
+   */
+  readonly ownerShareScale?: number;
 }
 
 export interface AdaptiveWorkerRegistration {
@@ -375,11 +384,16 @@ export class AdaptiveChunkDispatcher {
 
     while (nextSegment < this.segments.length) {
       for (const worker of this.workers.values()) {
-        if (this.isOverBudget(worker.telemetry) && !skippedWorkerIds.has(worker.id)) {
+        const reason = this.isOverBudget(worker.telemetry)
+          ? 'load-budget-exceeded'
+          : ownerShareScale(worker.telemetry) === 0
+            ? 'owner-yield'
+            : undefined;
+        if (reason !== undefined && !skippedWorkerIds.has(worker.id)) {
           skippedWorkerIds.add(worker.id);
           skippedWorkers.push({
             workerId: worker.id,
-            reason: 'load-budget-exceeded',
+            reason,
             loadReadings: {
               gpuBusyRatio: worker.telemetry.gpuBusyRatio,
               cpuBusyRatio: worker.telemetry.cpuBusyRatio,
@@ -620,11 +634,10 @@ export class AdaptiveChunkDispatcher {
     }
 
     const nearBudget = this.loadBudgetRatio * 0.75;
-    if (telemetry.gpuBusyRatio >= nearBudget || telemetry.cpuBusyRatio >= nearBudget) {
-      return 0.5;
-    }
-
-    return 1;
+    const budgetScale =
+      telemetry.gpuBusyRatio >= nearBudget || telemetry.cpuBusyRatio >= nearBudget ? 0.5 : 1;
+    // The owner's activity can only shrink the span further, never widen it.
+    return Math.min(budgetScale, ownerShareScale(telemetry));
   }
 
   private computeStabilityScale(worker: AdaptiveWorkerState): number {
@@ -709,6 +722,9 @@ export class AdaptiveChunkDispatcher {
     return worker.tier !== WorkerTier.TIER_3 &&
       worker.telemetry.uptimeMs >= this.longLivedWorkerMs &&
       !this.isOverBudget(worker.telemetry) &&
+      // A device whose owner is working hands the rest of the request to
+      // another device at the checkpoint instead of keeping a rolling chunk.
+      ownerShareScale(worker.telemetry) === 1 &&
       worker.telemetry.failureRate < 0.1;
   }
 
@@ -798,6 +814,9 @@ export class AdaptiveChunkDispatcher {
     assertFiniteNonNegative('checkpointBytesPerSecond', telemetry.checkpointBytesPerSecond);
     assertUnitRatio('failureRate', telemetry.failureRate);
     assertFiniteNonNegative('heartbeatJitterMs', telemetry.heartbeatJitterMs);
+    if (telemetry.ownerShareScale !== undefined) {
+      assertUnitRatio('ownerShareScale', telemetry.ownerShareScale);
+    }
   }
 
   private validateAndSynchronizeCacheResidency(
@@ -1165,6 +1184,11 @@ function snapshotWorkerTelemetry(telemetry: WorkerTelemetry): WorkerTelemetry {
     'heartbeatJitterMs',
     'worker telemetry heartbeatJitterMs could not be read',
   ) as number;
+  const ownerShareScale = readRuntimeField(
+    runtimeTelemetry,
+    'ownerShareScale',
+    'worker telemetry ownerShareScale could not be read',
+  ) as number | undefined;
 
   return Object.freeze({
     uptimeMs,
@@ -1177,6 +1201,7 @@ function snapshotWorkerTelemetry(telemetry: WorkerTelemetry): WorkerTelemetry {
     checkpointBytesPerSecond,
     failureRate,
     heartbeatJitterMs,
+    ...(ownerShareScale === undefined ? {} : { ownerShareScale }),
   });
 }
 
@@ -1224,6 +1249,11 @@ function assertUnitRatio(name: string, value: number): void {
   if (!Number.isFinite(value) || value < 0 || value > 1) {
     throw new Error(`${name} must be a finite number in [0, 1]`);
   }
+}
+
+/** Owner share with the backward-compatible default (absent = full share). */
+function ownerShareScale(telemetry: WorkerTelemetry): number {
+  return telemetry.ownerShareScale ?? 1;
 }
 
 function clamp(min: number, max: number, value: number): number {

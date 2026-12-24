@@ -15,7 +15,6 @@
 
 import type { ArtifactResidencyLedger } from './artifact-residency-ledger.js';
 import type { WorkerId, WorkerInfo, SegmentConfig } from './types.js';
-import { WorkerStatus } from './types.js';
 import { WorkerPool } from './worker-pool.js';
 import { isContiguousLayerSuccessor } from './segment-layer-range.js';
 
@@ -177,7 +176,8 @@ export class SpanRouter {
     const candidates: RankedWorker[] = [];
 
     for (const worker of this.workerPool.allWorkers()) {
-      if (worker.status !== WorkerStatus.IDLE || usedWorkers.has(worker.id)) continue;
+      // isAssignable = idle and not yielding to its owner (src/owner-yield.ts).
+      if (!this.workerPool.isAssignable(worker.id) || usedWorkers.has(worker.id)) continue;
       const maxSpan = this.computeMaximumSpan(worker, startSegment);
       if (maxSpan < 1) continue;
 

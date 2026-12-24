@@ -46,6 +46,7 @@ Workers must report these values at registration and on each heartbeat:
 | `tokensPerSecond` | Recent successful span executions | Estimate whether a larger chunk improves total latency. |
 | `checkpointBytesPerSecond` | Recent checkpoint relay timing | Decide whether avoiding a checkpoint transfer is worth a larger chunk. |
 | `failureRate` | Coordinator rolling window | Penalize workers that recently disconnected or timed out. |
+| `ownerShareScale` (optional) | `OwnerYieldController` in the worker tab (`src/owner-yield.ts`) | Shrink (0.5) or stop (0) assignments while the device owner is working; absent means 1. See [`research-2026-12-lossless-relay-and-owner-yield.md`](./research-2026-12-lossless-relay-and-owner-yield.md). |
 
 Telemetry must be treated as untrusted input. It can guide scheduling, but the
 Coordinator still enforces maximum span size, heartbeat timeouts, allowlisted
@@ -64,6 +65,8 @@ loadBudgetScale =
   1.0 when gpuBusyRatio and cpuBusyRatio are within the target budget
   0.5 when either value is near the budget ceiling
   0.0 when either value exceeds the budget or is unknown for a Tier 3 worker
+  then min(that, ownerShareScale ?? 1); 0 is reported as skip reason
+  `owner-yield`, and a value below 1 disables rolling consecutive chunks
 
 stabilityScale =
   1.0 for long-lived workers with clean heartbeats

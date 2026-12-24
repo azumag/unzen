@@ -44,8 +44,8 @@ unzen はブラウザを開くだけで参加できることが強みで、参�
 ### WorkerPool: 変化の通知と drain
 
 - `subscribe(listener)` — pool のメソッドが状態を変えた直後に同期で通知する。
-  - `joined`: 登録、または disconnected からの heartbeat 復帰
-  - `available`: busy → idle
+  - `joined`: 登録、または disconnected からの heartbeat 復帰（持ち主に譲っている worker は IDLE でも割り当て対象外。`isAssignable` で判定）
+  - `available`: busy → idle、または譲っていた idle の worker が戻ったとき（譲っている間は出さない）
   - `lost`: `unregister`、`markDisconnected`、同じ id の再登録（古い接続の分）、drain 後の削除。
     すでに disconnected の worker は二度報告しない。再登録では新しい記録を保存してから通知する。
   - 例外を投げる listener は握りつぶし、他の listener と pool の状態更新を止めない。
@@ -53,6 +53,8 @@ unzen はブラウザを開くだけで参加できることが強みで、参�
 - `drain(id)` — 穏当な離脱。idle なら即削除（`'removed'`）、busy なら新しい仕事を渡さず、
   今の span が終わった時点（`markIdle`）で削除（`'draining'`）。drain 中に切断されたら
   heartbeat で復活しないよう削除する。再登録（新しい接続）で drain は解除。
+- `setOwnerYield(id, yielding)` — drain の「戻ってくる」版。持ち主が作業中の端末は登録を残したまま新しい仕事を受けず、戻ると `available` を出す。
+  詳細は [`research-2026-12-lossless-relay-and-owner-yield.md`](./research-2026-12-lossless-relay-and-owner-yield.md) §3.4。
 - `watchWorkerLoss(pool, id)` — その worker が `lost` になった瞬間に abort する
   `AbortSignal`。すでに不在・disconnected なら最初から abort 済み。
 

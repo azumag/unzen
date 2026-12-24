@@ -24,6 +24,8 @@ describe('WorkerPool worker-id runtime boundary', () => {
       expect(() => pool.markIdle(malformed)).toThrow(/workerId must be a non-empty string/);
       expect(() => pool.markDisconnected(malformed)).toThrow(/workerId must be a non-empty string/);
       expect(() => pool.get(malformed)).toThrow(/workerId must be a non-empty string/);
+      expect(() => pool.setOwnerYield(malformed, true)).toThrow(/workerId must be a non-empty string/);
+      expect(() => pool.isAssignable(malformed)).toThrow(/workerId must be a non-empty string/);
 
       expect(pool.size).toBe(1);
       expect(pool.get(id)?.status).toBe(WorkerStatus.IDLE);

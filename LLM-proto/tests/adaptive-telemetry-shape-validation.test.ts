@@ -279,6 +279,7 @@ describe('AdaptiveChunkDispatcher telemetry container validation', () => {
     ['checkpointBytesPerSecond', /worker telemetry checkpointBytesPerSecond could not be read/],
     ['failureRate', /worker telemetry failureRate could not be read/],
     ['heartbeatJitterMs', /worker telemetry heartbeatJitterMs could not be read/],
+    ['ownerShareScale', /worker telemetry ownerShareScale could not be read/],
   ] as const)(
     'bounds a throwing telemetry %s accessor without coercion',
     (field, expectedError) => {

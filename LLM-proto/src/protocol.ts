@@ -46,6 +46,7 @@ export type WorkerMessage =
   | WorkerRegisterMessage
   | WorkerHeartbeatMessage
   | WorkerLeavingMessage
+  | WorkerOwnerYieldMessage
   | SegmentResultMessage
   | SegmentFailedMessage;
 
@@ -73,6 +74,23 @@ export interface WorkerLeavingMessage {
   readonly type: 'worker:leaving';
   readonly payload: {
     readonly workerId: WorkerId;
+  };
+}
+
+/**
+ * Owner-first participation: the worker tab's OwnerYieldController
+ * (src/owner-yield.ts) reports `yielding: true` when its share drops to 0
+ * (the owner is working and the device is contended) and `false` when it
+ * recovers. The Coordinator stops offering the worker new work but keeps it
+ * registered; its current segment may finish. Unlike `worker:leaving` the
+ * worker comes back. The same connection-to-workerId binding applies.
+ * See docs/research-2026-12-lossless-relay-and-owner-yield.md.
+ */
+export interface WorkerOwnerYieldMessage {
+  readonly type: 'worker:owner-yield';
+  readonly payload: {
+    readonly workerId: WorkerId;
+    readonly yielding: boolean;
   };
 }
 

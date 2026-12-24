@@ -3,6 +3,7 @@ import type {
   SegmentResultMessage,
   WorkerHeartbeatMessage,
   WorkerLeavingMessage,
+  WorkerOwnerYieldMessage,
   WorkerMessage,
   WorkerRegisterMessage,
 } from './protocol.js';
@@ -112,6 +113,23 @@ function snapshotLeaving(payloadValue: unknown): WorkerLeavingMessage {
   });
 }
 
+function snapshotOwnerYield(payloadValue: unknown): WorkerOwnerYieldMessage {
+  const payload = requirePayload(payloadValue, 'worker:owner-yield');
+  const capturedWorkerId = payload.workerId;
+  const capturedYielding = payload.yielding;
+  if (typeof capturedYielding !== 'boolean') {
+    throw new TypeError('worker:owner-yield yielding must be a boolean');
+  }
+
+  return Object.freeze({
+    type: 'worker:owner-yield',
+    payload: Object.freeze({
+      workerId: requireWorkerId(capturedWorkerId),
+      yielding: capturedYielding,
+    }),
+  });
+}
+
 function snapshotSegmentResult(payloadValue: unknown): SegmentResultMessage {
   const payload = requirePayload(payloadValue, 'segment:result');
   const capturedRequestId = payload.requestId;
@@ -192,6 +210,10 @@ export function snapshotWorkerMessage(message: unknown): WorkerMessage {
     case 'worker:leaving': {
       const payload = message.payload;
       return snapshotLeaving(payload);
+    }
+    case 'worker:owner-yield': {
+      const payload = message.payload;
+      return snapshotOwnerYield(payload);
     }
     case 'segment:result': {
       const payload = message.payload;
